@@ -4,8 +4,8 @@
 
 **English** | [日本語](README.ja.md)
 
-AgentReview is a skill that has a local Claude Code review Codex's changes in a read-only
-snapshot, and then has Codex independently verify every finding.
+AgentReview is a Codex skill that sends changes to Claude Code for independent review in a
+read-only snapshot, then has Codex verify every finding before any fix is applied.
 
 ## What it does
 
