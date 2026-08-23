@@ -7,7 +7,7 @@
 
 この文書は [README.md](README.md) の翻訳です。英語版が正本であり、内容が食い違う場合は英語版が優先します。
 
-AgentReview は、Codex の変更をローカルの Claude Code に読み取り専用でレビューさせ、Codex が各 finding を独立検証するための skill です。
+AgentReview は、変更を Claude Code に渡して読み取り専用の snapshot 上で独立レビューさせ、修正を適用する前に Codex 自身がすべての finding を検証する、Codex 側の skill です。
 
 ## これは何をするものか
 
