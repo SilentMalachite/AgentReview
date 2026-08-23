@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -2445,14 +2446,14 @@ class WorktreeFingerprintTests(unittest.TestCase):
             _unstaged_digest=b"unstaged",
             _staged_digest=b"staged-before",
             _untracked_digest=b"untracked",
-            untracked_file_count=0,
+            untracked_record_count=0,
         )
         after = snapshot.WorktreeFingerprint(
             _status_digest=b"status-after",
             _unstaged_digest=b"unstaged",
             _staged_digest=b"staged-after",
             _untracked_digest=b"untracked",
-            untracked_file_count=0,
+            untracked_record_count=0,
         )
 
         comparison = snapshot.compare_fingerprints(before, after)
@@ -2532,7 +2533,7 @@ class WorktreeFingerprintTests(unittest.TestCase):
 
         comparison = snapshot.compare_fingerprints(before, after)
 
-        self.assertEqual(before.ignored_file_count, 1)
+        self.assertEqual(before.ignored_record_count, 1)
         self.assertFalse(comparison.changed)
         self.assertFalse(comparison.ignored_changed)
 
@@ -2568,8 +2569,59 @@ class WorktreeFingerprintTests(unittest.TestCase):
 
         comparison = snapshot.compare_fingerprints(before, after)
 
-        self.assertEqual(before.untracked_file_count, 1)
+        self.assertEqual(before.untracked_record_count, 1)
         self.assertFalse(comparison.changed)
+
+    def test_directory_marker_appearance_and_removal_change_the_fingerprint(
+        self,
+    ) -> None:
+        # Uses the ignored component: `git status` never reports ignored paths,
+        # so `ignored_changed` isolates the directory-marker record itself.
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("nested\n", encoding="utf-8")
+            fixture_git(repo, "add", ".gitignore")
+            fixture_git(repo, "commit", "-q", "-m", "ignore nested")
+            nested_repo = repo / "nested"
+
+            absent = snapshot.fingerprint_worktree(repo)
+            nested_repo.mkdir()
+            fixture_git(nested_repo, "init", "-q")
+            (nested_repo / "payload.txt").write_text("payload\n", encoding="utf-8")
+            present = snapshot.fingerprint_worktree(repo)
+            shutil.rmtree(nested_repo)
+            removed = snapshot.fingerprint_worktree(repo)
+
+        self.assertTrue(snapshot.compare_fingerprints(absent, present).ignored_changed)
+        self.assertTrue(snapshot.compare_fingerprints(present, removed).ignored_changed)
+
+    def test_directory_marker_is_distinguishable_from_a_file_of_the_same_name(
+        self,
+    ) -> None:
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("nested\n", encoding="utf-8")
+            fixture_git(repo, "add", ".gitignore")
+            fixture_git(repo, "commit", "-q", "-m", "ignore nested")
+
+            # An empty file, so the only differences left between the two
+            # fingerprints are the record path and its kind.
+            (repo / "nested").write_text("", encoding="utf-8")
+            as_file = snapshot.fingerprint_worktree(repo)
+
+            (repo / "nested").unlink()
+            nested_repo = repo / "nested"
+            nested_repo.mkdir()
+            fixture_git(nested_repo, "init", "-q")
+            as_marker = snapshot.fingerprint_worktree(repo)
+
+        self.assertTrue(
+            snapshot.compare_fingerprints(as_file, as_marker).ignored_changed
+        )
 
     def test_finding_09_ignored_untracked_changes_do_not_invalidate_fingerprint(self) -> None:
         from agent_review import snapshot
@@ -2640,7 +2692,7 @@ class WorktreeFingerprintTests(unittest.TestCase):
         self.assertNotIn(secret_name, repr(first_secret))
         self.assertNotIn("FIRST SECRET VALUE", repr(first_secret))
         with self.assertRaises(FrozenInstanceError):
-            first_secret.untracked_file_count = 0
+            first_secret.untracked_record_count = 0
 
     def test_fingerprint_does_not_run_repository_configured_commands_or_mutate_state(self) -> None:
         from agent_review import snapshot

@@ -142,19 +142,27 @@ class Snapshot:
 
 @dataclass(frozen=True, repr=False)
 class WorktreeFingerprint:
+    """Digests of one work tree, plus counts safe to show an operator.
+
+    The counts are records in a ``git ls-files --others`` listing, not files:
+    a nested Git repository is listed once as a directory marker regardless of
+    how many files it contains. They are diagnostic only and never drive a
+    safety decision.
+    """
+
     _status_digest: bytes = field(repr=False)
     _unstaged_digest: bytes = field(repr=False)
     _staged_digest: bytes = field(repr=False)
     _untracked_digest: bytes = field(repr=False)
-    untracked_file_count: int
+    untracked_record_count: int
     _ignored_digest: bytes = field(repr=False, default=b"")
-    ignored_file_count: int = 0
+    ignored_record_count: int = 0
 
     def __repr__(self) -> str:
         return (
             "WorktreeFingerprint("
-            f"untracked_file_count={self.untracked_file_count}, "
-            f"ignored_file_count={self.ignored_file_count})"
+            f"untracked_record_count={self.untracked_record_count}, "
+            f"ignored_record_count={self.ignored_record_count})"
         )
 
 
@@ -690,9 +698,9 @@ def fingerprint_worktree(root: str | Path) -> WorktreeFingerprint:
         _unstaged_digest=_sha256(unstaged),
         _staged_digest=_sha256(staged),
         _untracked_digest=untracked_digest,
-        untracked_file_count=untracked_count,
+        untracked_record_count=untracked_count,
         _ignored_digest=ignored_digest,
-        ignored_file_count=ignored_count,
+        ignored_record_count=ignored_count,
     )
 
 
