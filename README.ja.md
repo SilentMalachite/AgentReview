@@ -1,5 +1,8 @@
 # AgentReview
 
+> **One agent writes. Another reviews. The first verifies.**
+> 書くのは 1 つのエージェント。レビューするのはもう 1 つ。検証するのは書いた側。
+
 [English](README.md) | **日本語**
 
 この文書は [README.md](README.md) の翻訳です。英語版が正本であり、内容が食い違う場合は英語版が優先します。

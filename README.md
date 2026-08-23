@@ -1,5 +1,7 @@
 # AgentReview
 
+> **One agent writes. Another reviews. The first verifies.**
+
 **English** | [日本語](README.ja.md)
 
 AgentReview is a skill that has a local Claude Code review Codex's changes in a read-only
