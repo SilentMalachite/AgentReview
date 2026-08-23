@@ -50,7 +50,7 @@ v0.1 MUST:
 
 v0.1 does NOT aim to provide:
 
-- Gemini CLI or other reviewer providers;
+- reviewer providers other than Claude Code;
 - multi-model voting or consensus;
 - autonomous PR merging;
 - cloud review infrastructure;
@@ -62,6 +62,8 @@ v0.1 does NOT aim to provide:
 - general-purpose multi-agent orchestration.
 
 These may be considered later but must not complicate v0.1 unnecessarily.
+
+**Gemini CLI is explicitly not planned.** The next planned reviewer backend after v0.1 is **Grok Build**.
 
 ## 5. Terminology
 
@@ -343,7 +345,7 @@ Exact integration syntax may depend on the Codex skill mechanism.
 
 Optional arguments may later support explicit Git ranges or specification paths, but sensible repository-based defaults should be preferred.
 
-## 12. Extensibility
+## 12. Extensibility and Reviewer Roadmap
 
 v0.1 should isolate reviewer-specific behavior behind a small boundary.
 
@@ -353,15 +355,36 @@ Conceptually:
 ReviewRequest
     |
 Reviewer
-    |
-ClaudeCodeReviewer
+    |-- ClaudeCodeReviewer   # v0.1
+    `-- GrokBuildReviewer    # v0.2
     |
 ReviewResult
 ```
 
 Do not implement additional reviewers in v0.1.
 
-The boundary exists to prevent Claude-specific command construction and output parsing from leaking throughout the core workflow.
+The boundary exists to prevent provider-specific command construction, capability probing, authentication checks, safety controls, and output parsing from leaking throughout the core workflow.
+
+### 12.1 v0.2 — Grok Build
+
+After v0.1 satisfies its completion definition, v0.2 SHOULD add Grok Build as the second reviewer backend.
+
+The Grok Build integration should:
+
+1. invoke the local `grok` CLI in documented headless mode rather than automate the interactive TUI;
+2. use machine-readable output and JSON Schema constrained output when the installed Grok Build version supports the required capability;
+3. preserve the same review modes (`quick`, `milestone`, `deep`);
+4. produce the same provider-neutral internal `ReviewResult` / Finding representation;
+5. preserve the same rule that reviewer findings are advisory and Codex independently verifies every finding;
+6. perform provider-specific capability and authentication checks before review;
+7. fail closed if required safety or structured-output capabilities cannot be established;
+8. preserve the original repository and unrelated user work exactly as required for Claude Code;
+9. allow the caller to select Claude Code or Grok Build explicitly;
+10. avoid adding consensus/voting behavior in v0.2.
+
+### 12.2 Explicitly excluded roadmap item
+
+Gemini CLI is not a planned reviewer backend. Do not add Gemini-specific code, documentation, configuration, tests, or abstractions unless a future specification explicitly changes this decision.
 
 ## 13. Acceptance Criteria
 
@@ -410,4 +433,53 @@ v0.1 is complete when:
 - a real Codex -> Claude Code -> Codex verification workflow has been tested on a representative Git repository;
 - installation and usage are documented;
 - limitations are documented;
-- no additional reviewer backend is required for release.
+- no additional reviewer backend is required for the v0.1 release.
+
+Grok Build support is explicitly a **v0.2 feature** and must not block v0.1 release.
+
+## 15. v0.2 Direction — Grok Build Reviewer
+
+v0.2 extends AgentReview from one reviewer backend to two:
+
+```text
+Codex
+  |
+  +--> Claude Code
+  |
+  `--> Grok Build
+
+selected reviewer
+  |
+structured findings
+  |
+Codex independent verification
+```
+
+The user or calling workflow selects the reviewer. v0.2 does not automatically run both reviewers and does not attempt consensus.
+
+### Proposed v0.2 interface
+
+Conceptually:
+
+```text
+agent-review quick --reviewer claude
+agent-review milestone --reviewer grok
+agent-review deep --reviewer claude
+```
+
+Exact syntax may change during v0.2 planning, but existing v0.1 Claude behavior must remain backward compatible.
+
+### Proposed v0.2 acceptance themes
+
+A future v0.2 implementation plan should add acceptance criteria covering:
+
+- Grok Build executable/capability detection;
+- safe headless invocation;
+- structured output validation;
+- authentication failure handling;
+- timeout/interruption handling;
+- snapshot/working-tree preservation;
+- parity of `quick`, `milestone`, and `deep` semantics;
+- provider-neutral artifact rendering;
+- backward compatibility for Claude Code;
+- absence of Gemini CLI integration.

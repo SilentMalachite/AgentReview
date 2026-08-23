@@ -28,9 +28,11 @@ Each finding must be classified as:
 
 A classification must include a short rationale.
 
-## Scope for v0.1
+## Release Scope
 
-Implement only:
+### v0.1 — Claude Code reviewer
+
+v0.1 implements only:
 
 - Codex -> Claude Code review.
 - Local Claude Code CLI invocation.
@@ -39,9 +41,24 @@ Implement only:
 - Codex-side verification of review findings.
 - Three review depths: quick, milestone, deep.
 
-Do NOT add other reviewer backends, consensus systems, web services, GUIs, or unrelated orchestration in v0.1.
+Do NOT add other reviewer backends, consensus systems, web services, GUIs, or unrelated orchestration to v0.1.
 
-Design extension points cleanly, but do not implement speculative functionality.
+### v0.2 — Grok Build reviewer
+
+After v0.1 is complete and stable, the next reviewer backend is **Grok Build**.
+
+v0.2 should add:
+
+- Codex -> Grok Build review.
+- Local Grok Build CLI invocation in headless mode.
+- Structured reviewer output using Grok Build's machine-readable output capabilities, preferably JSON Schema constrained output when supported by the installed version.
+- The same `quick`, `milestone`, and `deep` review semantics used by Claude Code.
+- The same Codex-side independent verification contract.
+- Explicit reviewer selection without changing the meaning of existing Claude Code workflows.
+
+Do NOT implement Gemini CLI support. Gemini CLI is not part of the planned AgentReview roadmap unless explicitly requested in a future specification.
+
+Design extension points cleanly so Claude Code and Grok Build share the provider-neutral review contract while retaining provider-specific safety checks and invocation logic.
 
 ## Review Modes
 
@@ -197,7 +214,7 @@ Prefer deterministic Markdown or structured text for v0.1. Avoid unnecessary dep
 - Fail explicitly.
 - Make subprocess behavior observable.
 - Keep reviewer invocation separated from finding verification.
-- Keep provider-specific Claude Code logic behind a narrow boundary so future reviewers can be added without redesigning the core.
+- Keep provider-specific reviewer logic behind narrow boundaries. v0.1 contains `ClaudeCodeReviewer`; v0.2 should add a separate `GrokBuildReviewer` without weakening the shared review/verification contract.
 - Test parsing, error handling, command construction, and verification workflow.
 - Do not overengineer v0.1.
 
@@ -210,3 +227,16 @@ A feature is complete only when:
 3. Safety invariants remain intact.
 4. Documentation reflects user-visible behavior.
 5. No unrelated changes are introduced.
+
+
+## Reviewer Roadmap
+
+The intended reviewer order is:
+
+1. **Claude Code** — v0.1, first stable reviewer.
+2. **Grok Build** — v0.2, second independent reviewer.
+3. Additional providers — only by a future explicit specification.
+
+AgentReview must not become a generic multi-agent framework. A new reviewer is justified only when it can preserve the same safety, structured-output, evidence, verification, and working-tree protection guarantees.
+
+For Grok Build, prefer its documented headless CLI mode rather than driving the interactive TUI. Treat CLI capabilities as version-sensitive: verify required flags/capabilities at runtime and fail closed when the installed version cannot prove the required safety or structured-output behavior.
