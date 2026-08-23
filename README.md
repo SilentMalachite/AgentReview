@@ -48,19 +48,89 @@ model の consensus、GUI、web service もありません。詳細は「v0.1 �
 - ローカルに配置され、`PATH` から実行できる Claude Code CLI
 - `claude auth status --json` が `loggedIn: true` を返す認証済み環境
 
-## Skill として配置する
+## インストール
 
-`SKILL.md`、`scripts/`、`references/` を含む AgentReview ディレクトリ全体を、次のいずれかへ配置します。
+AgentReview は Python 標準ライブラリだけで動作します。`pip install` は不要で、リポジトリ一式を
+skill ディレクトリへ置くだけです。事前に「前提」の各項目を満たしていることを確認してください。
 
-- 個人用: `$HOME/.agents/skills/agent-review`
-- リポジトリ用: `$REPO_ROOT/.agents/skills/agent-review`
+### 1. 配置する
 
-Codex では `$agent-review` と指定して利用します。skill が表示されない場合は Codex を再起動してください。
-
-実行前に、skill とレビュー対象を別々の絶対パスとして解決します。ランチャーをレビュー対象リポジトリや現在の作業ディレクトリから組み立てず、対象側に同名の `scripts/agent-review` があっても実行しないでください。
+skill ディレクトリへ直接 clone するのが最も簡単です。
 
 ```bash
-export AGENT_REVIEW_SKILL_DIR="/absolute/path/to/agent-review"
+# 個人用: すべてのリポジトリから使う
+mkdir -p "$HOME/.agents/skills"
+git clone https://github.com/SilentMalachite/AgentReview.git \
+  "$HOME/.agents/skills/agent-review"
+
+# リポジトリ用: 特定のリポジトリでだけ使う
+mkdir -p "$REPO_ROOT/.agents/skills"
+git clone https://github.com/SilentMalachite/AgentReview.git \
+  "$REPO_ROOT/.agents/skills/agent-review"
+```
+
+すでに手元へ clone してある場合は symlink でも動作します。ランチャーは
+`Path(__file__).resolve()` で実体を解決します。
+
+```bash
+ln -s /absolute/path/to/AgentReview "$HOME/.agents/skills/agent-review"
+```
+
+clone や symlink ではなくファイルをコピーして配置する場合は、次の 4 つをすべて含めてください。
+`agent_review/` は実装本体です。これが欠けるとランチャーは
+`ModuleNotFoundError: No module named 'agent_review'` で起動しません。
+
+| 必要なもの | 内容 |
+| --- | --- |
+| `agent_review/` | 実装本体（Python パッケージ） |
+| `scripts/` | ランチャー `scripts/agent-review` |
+| `SKILL.md` | エージェントが読む skill 定義 |
+| `references/` | `SKILL.md` から参照する finding 検証手順 |
+
+### 2. 動作を確認する
+
+```bash
+"$HOME/.agents/skills/agent-review/scripts/agent-review" --help
+```
+
+`usage: agent-review [-h] {quick,milestone,deep,verify,finalize} ...` が表示されれば配置は
+成功です。あわせて reviewer 側の前提も確認します。
+
+```bash
+claude --version
+claude auth status --json
+```
+
+### 3. Codex から利用する
+
+Codex では `$agent-review` と指定します。skill が表示されない場合は Codex を再起動して
+ください。
+
+### 更新する
+
+```bash
+git -C "$HOME/.agents/skills/agent-review" pull
+```
+
+コピーで配置した場合は、上表の 4 つを再度コピーし直してください。
+
+### 削除する
+
+```bash
+rm -rf "$HOME/.agents/skills/agent-review"
+```
+
+対象リポジトリに作られた成果物 `.agent-review/` は skill の削除では消えません。不要なら
+個別に削除してください。
+
+### 実行時のパス指定
+
+実行前に、skill とレビュー対象を別々の絶対パスとして解決します。ランチャーをレビュー対象
+リポジトリや現在の作業ディレクトリから組み立てず、対象側に同名の `scripts/agent-review` が
+あっても実行しないでください。
+
+```bash
+export AGENT_REVIEW_SKILL_DIR="$HOME/.agents/skills/agent-review"
 export AGENT_REVIEW_TARGET_REPO="/absolute/path/to/target-repository"
 ```
 
