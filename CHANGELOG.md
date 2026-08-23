@@ -21,6 +21,7 @@ AgentReview の主要な変更を記録します。
 - artifact schema v2。coverage を成果物へ恒久記録する (`ca3dd2d`)
 - gitignore 済みファイルの変更を独立コンポーネントとして fingerprint し、レビューを
   中断させずに非致命的な診断として CLI へ通知する (`ca3dd2d`)
+- `CHANGELOG.md` (`261aadc`)
 
 ### Changed
 
@@ -34,6 +35,11 @@ AgentReview の主要な変更を記録します。
 - README に POSIX 専用要件と環境 allowlist の実態を反映 (`ca3dd2d`)
 - `.serena/` を追跡対象から除外。Serena MCP のツールローカルなメタデータであり、
   リポジトリで共有する性質のものではない (`63456ae`)
+- README に「これは何をするものか」「何が出てくるか」「何をしないか」を追加。冒頭の
+  一文だけでは、解決する課題、処理の流れ、出力される成果物が読み取れなかった
+  (`0fd7232`)
+- README の「Skill として配置する」を「インストール」へ差し替え、入手（`git clone`）、
+  symlink とコピーによる配置、動作確認、更新、削除の手順を追加 (`490bff5`)
 
 ### Fixed
 
@@ -55,3 +61,7 @@ AgentReview の主要な変更を記録します。
   `review.diff` に残っているファイルを「除外済み」と偽らないようにした (`ca3dd2d`)
 - reviewer: 環境 allowlist に小文字プロキシ変数、TLS CA、Bedrock / Vertex 関連を追加し、
   それらの構成で不透明な認証エラーになる問題を修正 (`ca3dd2d`)
+- README: skill の配置に必要なファイルを `SKILL.md`、`scripts/`、`references/` と記載して
+  いたが、実装本体の `agent_review/` が抜けていた。`scripts/agent-review` は
+  `parents[1]` を `sys.path` へ入れて `agent_review.cli` を import するため、記載どおりに
+  配置すると `ModuleNotFoundError` で起動しなかった (`490bff5`)
