@@ -1,0 +1,57 @@
+# Changelog
+
+AgentReview の主要な変更を記録します。
+
+形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従い、バージョニングは
+[Semantic Versioning](https://semver.org/lang/ja/) に従います。
+
+リリースタグはまだ存在しません。`pyproject.toml` の `version = "0.1.0"` は開発中の目標
+バージョンであり、以下はすべて未リリースの変更です。
+
+## [Unreleased]
+
+### Added
+
+- AgentReview v0.1 の初期実装。Codex → Claude Code → Codex verification のレビュー
+  ワークフロー、`agent-review` CLI（`review` / `verify` / `finalize`）、および
+  `snapshot` / `git_context` / `reviewer` / `artifact` / `workflow` の各モジュール。
+  あわせて SPEC、README、SKILL を追加 (`e0a0e87`)
+- レビュースコープの `CoverageReport`。除外判断を単一の源に集約し、review brief、
+  fail-closed 判定、成果物 JSON の 3 箇所へ供給する (`ca3dd2d`)
+- artifact schema v2。coverage を成果物へ恒久記録する (`ca3dd2d`)
+- gitignore 済みファイルの変更を独立コンポーネントとして fingerprint し、レビューを
+  中断させずに非致命的な診断として CLI へ通知する (`ca3dd2d`)
+
+### Changed
+
+- レビュー対象が除外規則で全損した実行は、reviewer を起動する前に停止する (`ca3dd2d`)
+- `discover_claude_code()` を fingerprint / snapshot より前へ移動し、reviewer 不在時の
+  無駄なスナップショット作成と誤検知を避ける (`ca3dd2d`)
+- rename taint の blob 読み取りを呼び出し内でメモ化。object storage probe と index
+  listing を working-tree scope 限定にし、不要な git 起動を削減 (`ca3dd2d`)
+- `_raw_blob_oid` をモジュールスコープへ巻き上げ、デッドコード
+  `_raw_rename_endpoints` を削除 (`ca3dd2d`)
+- README に POSIX 専用要件と環境 allowlist の実態を反映 (`ca3dd2d`)
+- `.serena/` を追跡対象から除外。Serena MCP のツールローカルなメタデータであり、
+  リポジトリで共有する性質のものではない (`63456ae`)
+
+### Fixed
+
+- snapshot: ignored 対象が入れ子の Git リポジトリの場合、`git ls-files --others
+  --ignored` が末尾 `/` 付きの directory marker を返すため、fingerprint が
+  `SnapshotError`（unsafe path）で失敗していた問題。ignored fingerprint に限り
+  directory marker を許可し、内部を走査せず専用種別として hash する。untracked 側は
+  従来どおり directory marker を拒否し fail-closed を維持する (`a4e6e07`)
+- git_context: untracked パスを `:(top,literal)` pathspec で intent-add するようにし、
+  `:` で始まるファイル名が 1 つあるだけでレビューが abort する問題を修正 (`ca3dd2d`)
+- artifact: coverage のパス検証を `_repository_path` に分離し、`a\b.txt` のような
+  POSIX 正当ファイル名でレビュー完了後に成果物書き込みが失敗する問題を修正
+  (`ca3dd2d`)
+- artifact: schema v1 の成果物を読み込み時に移行し、検証途中の成果物が恒久的に
+  `verify` / `finalize` 不能になる問題を修正 (`ca3dd2d`)
+- snapshot: `cat-file --batch` の blob 読み取りに watchdog を追加し、応答しない Git に
+  対する無限待機を防止 (`ca3dd2d`)
+- snapshot: 実際に削除したパスのみを dropped として報告し、スナップショットと
+  `review.diff` に残っているファイルを「除外済み」と偽らないようにした (`ca3dd2d`)
+- reviewer: 環境 allowlist に小文字プロキシ変数、TLS CA、Bedrock / Vertex 関連を追加し、
+  それらの構成で不透明な認証エラーになる問題を修正 (`ca3dd2d`)
