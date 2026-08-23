@@ -22,6 +22,11 @@ AgentReview の主要な変更を記録します。
 - gitignore 済みファイルの変更を独立コンポーネントとして fingerprint し、レビューを
   中断させずに非致命的な診断として CLI へ通知する (`ca3dd2d`)
 - `CHANGELOG.md` (`261aadc`)
+- directory marker が fingerprint の digest に寄与することの回帰テスト。marker の出現・消失が
+  `ignored_changed` を立てること、同名の空ファイルと marker が区別されることを検証する。
+  `fingerprint_worktree` は `git status --untracked-files=all` も hash するため、untracked 経路
+  では marker の有無が status 側で検知されてしまう。`git status` が報告しない ignored 経路を
+  使うことで marker レコードだけを分離した (`6200e98`)
 
 ### Changed
 
@@ -40,6 +45,11 @@ AgentReview の主要な変更を記録します。
   (`0fd7232`)
 - README の「Skill として配置する」を「インストール」へ差し替え、入手（`git clone`）、
   symlink とコピーによる配置、動作確認、更新、削除の手順を追加 (`490bff5`)
+- `WorktreeFingerprint` の `untracked_file_count` / `ignored_file_count` を
+  `untracked_record_count` / `ignored_record_count` へ改名。これは files ではなく
+  `git ls-files --others` の records の数であり、入れ子 Git リポジトリは含有ファイル数に
+  よらず directory marker 1 件として数えられる。両フィールドは `__repr__` 以外に消費者が
+  なく診断専用で、安全判定には使わない旨を docstring に明記した (`6200e98`)
 
 ### Fixed
 
