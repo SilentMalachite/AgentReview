@@ -5,10 +5,7 @@ AgentReview の主要な変更を記録します。
 形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従い、バージョニングは
 [Semantic Versioning](https://semver.org/lang/ja/) に従います。
 
-リリースタグはまだ存在しません。`pyproject.toml` の `version = "0.1.0"` は開発中の目標
-バージョンであり、以下はすべて未リリースの変更です。
-
-## [Unreleased]
+## [0.1.0] - 2026-08-24
 
 ### Added
 
