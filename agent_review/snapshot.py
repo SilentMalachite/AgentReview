@@ -616,18 +616,23 @@ def _ignored_fingerprint(root: Path) -> tuple[bytes, int]:
     result = _git_read(
         root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
     )
-    return _fingerprint_records(root, result.stdout, allow_directory_markers=True)
+    return _fingerprint_records(root, result.stdout)
 
 
-def _fingerprint_records(
-    root: Path, listing: bytes, *, allow_directory_markers: bool = False
-) -> tuple[bytes, int]:
+def _fingerprint_records(root: Path, listing: bytes) -> tuple[bytes, int]:
+    """Fingerprint one ``git ls-files --others`` listing.
+
+    A nested Git repository is reported by Git as a single ``path/`` directory
+    marker rather than as its contained files. Such a marker is recorded by
+    path alone, without traversing into the foreign work tree, so it captures
+    the directory's existence but not its contents.
+    """
     records = sorted(path for path in listing.split(b"\0") if path)
     digest = hashlib.sha256()
     included_count = 0
     for encoded_relative in records:
         relative = os.fsdecode(encoded_relative)
-        if allow_directory_markers and encoded_relative.endswith(b"/"):
+        if encoded_relative.endswith(b"/"):
             _validate_tree_path(os.fsdecode(encoded_relative[:-1]))
             kind = b"directory-marker"
             content_digest = _sha256(b"")

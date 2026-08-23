@@ -2536,6 +2536,41 @@ class WorktreeFingerprintTests(unittest.TestCase):
         self.assertFalse(comparison.changed)
         self.assertFalse(comparison.ignored_changed)
 
+    def test_untracked_nested_repository_marker_is_fingerprinted_without_traversal(
+        self,
+    ) -> None:
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            nested_repo = repo / "nested-repo"
+            nested_repo.mkdir()
+            fixture_git(nested_repo, "init", "-q")
+            (nested_repo / "payload.txt").write_text("first\n", encoding="utf-8")
+
+            listing = fixture_git(
+                repo,
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ).stdout
+            self.assertEqual(listing, b"nested-repo/\0")
+
+            try:
+                before = snapshot.fingerprint_worktree(repo)
+                (nested_repo / "payload.txt").write_text(
+                    "second\n", encoding="utf-8"
+                )
+                after = snapshot.fingerprint_worktree(repo)
+            except snapshot.SnapshotError:
+                self.fail("untracked nested repository marker was rejected")
+
+        comparison = snapshot.compare_fingerprints(before, after)
+
+        self.assertEqual(before.untracked_file_count, 1)
+        self.assertFalse(comparison.changed)
+
     def test_finding_09_ignored_untracked_changes_do_not_invalidate_fingerprint(self) -> None:
         from agent_review import snapshot
 
