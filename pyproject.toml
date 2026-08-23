@@ -1,0 +1,6 @@
+[project]
+name = "agent-review"
+version = "0.1.0"
+description = "Independent local Claude Code review for agent-driven development"
+requires-python = ">=3.11"
+dependencies = []
