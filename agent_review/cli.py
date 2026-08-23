@@ -35,11 +35,13 @@ from .git_context import (
     InvalidReviewRange,
     NotGitRepository,
     ReviewRangeUnavailable,
+    UnresolvedMergeConflictError,
 )
 from .models import ReviewMode, Verdict
 from .reviewer import (
     ClaudeAuthenticationError,
     ClaudeCapabilityError,
+    ClaudeCustomEndpointError,
     ClaudeExecutableNotFound,
     ClaudeInvocationError,
     ClaudeOutputError,
@@ -56,6 +58,7 @@ from .snapshot import (
 )
 from .workflow import (
     DEFAULT_REVIEW_TIMEOUT,
+    EmptyReviewScopeError,
     PostReviewFingerprintError,
     ReviewRequest,
     SnapshotCleanupError,
@@ -153,7 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     Path(args.output_dir) if args.output_dir is not None else None
                 ),
             )
-            paths = run_review(request)
+            paths = run_review(request, notify=_print_notice)
             store = _store_for_run_json(paths.json_path)
             state = store.load(paths)
             _print_success(paths, state)
@@ -199,6 +202,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Claude Code authentication failed" + _render_diagnostic(error)
         )
         return 4
+    except ClaudeCustomEndpointError:
+        _print_error(
+            "refusing to run with ANTHROPIC_BASE_URL set; unset it, or set "
+            "AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT=1 to acknowledge"
+        )
+        return 4
     except ClaudeCapabilityError as error:
         _print_error(
             "Claude Code safety capabilities are unavailable"
@@ -218,6 +227,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ReviewerError as error:
         _print_error("reviewer invocation failed" + _render_diagnostic(error))
         return 4
+    except EmptyReviewScopeError as error:
+        _print_error(str(error))
+        return 3
+    except UnresolvedMergeConflictError as error:
+        _print_error(str(error))
+        return 3
     except NotGitRepository:
         _print_error("repository is not a Git worktree")
         return 3
@@ -289,6 +304,10 @@ def _print_error(message: str) -> None:
     print(f"agent-review: {message}", file=sys.stderr)
 
 
+def _print_notice(message: str) -> None:
+    print(f"agent-review: notice: {message}", file=sys.stderr)
+
+
 _PUBLIC_REASON_BY_ERROR_TYPE: dict[type[BaseException], str] = {
     SnapshotError: "SnapshotError",
     SensitiveContextError: "SensitiveContextError",
@@ -333,12 +352,24 @@ def _render_reason(error: BaseException) -> str:
 
     rendered = f"; reason={reason}"
     if type(error) is WorkingTreeChangedError:
-        changed_count = getattr(error, "changed_count", None)
+        changed_components = getattr(error, "changed_components", None)
+        component_order = ("status", "staged", "unstaged", "untracked")
         if (
-            type(changed_count) is int
-            and 0 <= changed_count <= sys.maxsize
+            type(changed_components) is tuple
+            and bool(changed_components)
+            and all(
+                type(component) is str and component in component_order
+                for component in changed_components
+            )
+            and len(set(changed_components)) == len(changed_components)
+            and changed_components
+            == tuple(
+                component
+                for component in component_order
+                if component in changed_components
+            )
         ):
-            rendered += f", changed_count={changed_count}"
+            rendered += f", changed={','.join(changed_components)}"
     return rendered
 
 

@@ -1,5 +1,7 @@
 from contextlib import contextmanager
 import contextlib
+from dataclasses import replace
+import inspect
 import io
 import json
 import os
@@ -18,8 +20,15 @@ from agent_review.git_context import (
     RepositoryStatus,
     ReviewScope,
 )
-from agent_review.models import Finding, ReviewerOutput, ReviewMode, Severity
-from agent_review.reviewer import ClaudeInvocationError
+from agent_review.models import (
+    CoverageReport,
+    DroppedPath,
+    Finding,
+    ReviewerOutput,
+    ReviewMode,
+    Severity,
+)
+from agent_review.reviewer import ClaudeExecutableNotFound, ClaudeInvocationError
 from agent_review.snapshot import (
     FilteredReviewPaths,
     FingerprintComparison,
@@ -165,9 +174,14 @@ def write_fake_claude(root: Path) -> Path:
         "        'disable_auto_memory': os.environ.get('CLAUDE_CODE_DISABLE_AUTO_MEMORY'),\n"
         "        'skip_prompt_history': os.environ.get('CLAUDE_CODE_SKIP_PROMPT_HISTORY'),\n"
         "    }\n"
-        "    pathlib.Path(os.environ['AGENT_REVIEW_TEST_CAPTURE']).write_text(\n"
+        "    mode = next(\n"
+        "        value for value in ('quick', 'milestone', 'deep')\n"
+        "        if f'Review mode: {value}' in prompt\n"
+        "    )\n"
+        "    control = pathlib.Path(os.environ['TMPDIR'])\n"
+        "    (control / f'capture-{mode}.json').write_text(\n"
         "        json.dumps(capture), encoding='utf-8')\n"
-        "    if os.environ.get('AGENT_REVIEW_TEST_BAD_OUTPUT') == '1':\n"
+        "    if (control / 'agent-review-test-bad-output').exists():\n"
         "        print('not-json')\n"
         "    else:\n"
         f"        print({envelope!r})\n",
@@ -234,12 +248,18 @@ class FakeSnapshot:
         root: Path,
         events: list[str],
         *,
+        coverage: CoverageReport | None = None,
         write_error: BaseException | None = None,
         lock_error: BaseException | None = None,
     ) -> None:
         self.root = root
         self.reviewer_context_paths = (".agent-review-input/SPEC.md",)
         self.skipped_sensitive_count = 2
+        self.coverage = coverage or CoverageReport(
+            requested_paths=("src/main.py",),
+            reviewed_paths=("src/main.py",),
+            dropped=(),
+        )
         self.events = events
         self.write_error = write_error
         self.lock_error = lock_error
@@ -319,10 +339,18 @@ class ReviewRequestTests(unittest.TestCase):
 
 
 class CreateReviewRunTests(unittest.TestCase):
+    def test_finding_10_create_review_run_requires_coverage(self) -> None:
+        self.assertIn("coverage", inspect.signature(create_review_run).parameters)
+
     def test_preserves_finding_and_reviewer_visible_context_order(self) -> None:
         request = ReviewRequest(Path("."), ReviewMode.DEEP)
         scope = make_scope(Path("/repo"))
         output = make_output()
+        coverage = CoverageReport(
+            requested_paths=("src/main.py",),
+            reviewed_paths=("src/main.py",),
+            dropped=(),
+        )
 
         first = create_review_run(
             request,
@@ -330,6 +358,7 @@ class CreateReviewRunTests(unittest.TestCase):
             "Claude Code",
             output,
             context_paths=("SPEC.md", "docs/plan.md"),
+            coverage=coverage,
         )
         second = create_review_run(
             request,
@@ -337,9 +366,10 @@ class CreateReviewRunTests(unittest.TestCase):
             "Claude Code",
             output,
             context_paths=("SPEC.md", "docs/plan.md"),
+            coverage=coverage,
         )
 
-        self.assertEqual(first.schema_version, 1)
+        self.assertEqual(first.schema_version, 2)
         self.assertEqual(first.mode, ReviewMode.DEEP)
         self.assertEqual(first.reviewer, "Claude Code")
         self.assertEqual(first.review_range, "main..HEAD")
@@ -362,6 +392,7 @@ class RunReviewTests(unittest.TestCase):
         after_fingerprint_error: BaseException | None = None,
         working_scope: bool = False,
         refresh_inspection_error: BaseException | None = None,
+        coverage: CoverageReport | None = None,
     ):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -403,6 +434,7 @@ class RunReviewTests(unittest.TestCase):
                 yield FakeSnapshot(
                     root / "snapshot",
                     events,
+                    coverage=coverage,
                     write_error=snapshot_write_error,
                     lock_error=snapshot_lock_error,
                 )
@@ -428,7 +460,11 @@ class RunReviewTests(unittest.TestCase):
             mock.patch(
                 "agent_review.workflow.filter_sensitive_review_paths",
                 side_effect=lambda *args, **kwargs: events.append("filter")
-                or FilteredReviewPaths(("src/main.py",), ("SPEC.md",), 1, 0, 0),
+                or FilteredReviewPaths(
+                    ("src/main.py",),
+                    ("SPEC.md",),
+                    (DroppedPath(".env", "sensitive"),),
+                ),
             ),
             mock.patch(
                 "agent_review.workflow.build_diff",
@@ -441,7 +477,11 @@ class RunReviewTests(unittest.TestCase):
             mock.patch(
                 "agent_review.workflow.compare_fingerprints",
                 side_effect=lambda *args: events.append("compare")
-                or FingerprintComparison(changed, 2 if changed else 0),
+                or FingerprintComparison(
+                    changed,
+                    2 if changed else 0,
+                    ("unstaged", "untracked") if changed else (),
+                ),
             ),
             mock.patch(
                 "agent_review.workflow.materialize_snapshot", snapshot_context
@@ -485,7 +525,39 @@ class RunReviewTests(unittest.TestCase):
         self.assertEqual(store.run.context, (".agent-review-input/SPEC.md",))
         self.assertEqual(reviewer.cwd, root / "snapshot")
         self.assertEqual(reviewer.timeout, request.timeout)
-        self.assertIn("Skipped sensitive paths", reviewer.prompt)
+        self.assertIn("Dropped paths by reason", reviewer.prompt)
+
+    def test_finding_01_all_withheld_scope_stops_before_reviewer_and_artifact(self) -> None:
+        from agent_review import workflow
+
+        self.assertTrue(hasattr(workflow, "EmptyReviewScopeError"))
+        coverage = CoverageReport(
+            requested_paths=(".env", "production.env"),
+            reviewed_paths=(),
+            dropped=(
+                DroppedPath(".env", "sensitive"),
+                DroppedPath("production.env", "sensitive"),
+            ),
+        )
+        root, events, reviewer, store, patches = self._patched_run(
+            coverage=coverage
+        )
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7]:
+            with self.assertRaises(workflow.EmptyReviewScopeError) as raised:
+                run_review(
+                    ReviewRequest(root, ReviewMode.QUICK),
+                    reviewer=reviewer,
+                    store=store,
+                )
+
+        self.assertEqual(
+            str(raised.exception),
+            "review scope is empty: all 2 changed paths were withheld (sensitive=2)",
+        )
+        self.assertNotIn("write-inputs", events)
+        self.assertNotIn("review", events)
+        self.assertNotIn("artifact", events)
 
     def test_working_scope_refresh_is_after_lock_and_before_reviewer(self) -> None:
         root, events, reviewer, store, patches = self._patched_run(
@@ -537,6 +609,28 @@ class RunReviewTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", exception_chain_text(caught.exception))
         self.assertNotIn(".env", exception_chain_text(caught.exception))
         self.assertNotIn("/secret", exception_chain_text(caught.exception))
+
+    def test_finding_08_working_scope_refresh_compares_endpoint_blob_ids(self) -> None:
+        from agent_review import workflow
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            request = ReviewRequest(root, ReviewMode.QUICK)
+            scope = replace(
+                make_working_scope(root),
+                rename_destination_blobs=(("src/main.py", "a" * 40),),
+            )
+            changed = replace(
+                scope,
+                rename_destination_blobs=(("src/main.py", "b" * 40),),
+            )
+            with mock.patch.object(
+                workflow, "inspect_repository", return_value=mock.sentinel.context
+            ), mock.patch.object(
+                workflow, "resolve_scope", return_value=changed
+            ):
+                with self.assertRaises(workflow.WorkingScopeVerificationError):
+                    workflow._verify_working_scope_endpoints(request, scope)
 
     def test_working_scope_refresh_failure_cleans_and_fingerprints_before_error(
         self,
@@ -602,6 +696,94 @@ class RunReviewTests(unittest.TestCase):
             ) as inspect_repository:
                 workflow._verify_working_scope_endpoints(request, revision_scope)
             inspect_repository.assert_not_called()
+
+    def test_dropped_paths_never_appear_in_the_reviewed_diff(self) -> None:
+        from agent_review import workflow
+
+        class DiffReadingReviewer(FakeReviewer):
+            captured = b""
+
+            def review(
+                self, *, cwd: Path, prompt: str, timeout: float
+            ) -> ReviewerOutput:
+                self.captured = (cwd / "review.diff").read_bytes()
+                return super().review(cwd=cwd, prompt=prompt, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_dirty_repository(Path(temp_dir))
+            (repo / "build").mkdir()
+            (repo / "build" / "out.txt").write_text(
+                "BUILD OUTPUT MARKER\n", encoding="utf-8"
+            )
+            git(repo, "add", "-f", "build/out.txt")
+            git(repo, "commit", "-q", "-m", "tracked build output")
+            with (repo / ".gitignore").open("a", encoding="utf-8") as handle:
+                handle.write("build/\n")
+            git(repo, "rm", "-q", "--cached", "build/out.txt")
+
+            events: list[str] = []
+            reviewer = DiffReadingReviewer(events)
+            store = FakeStore(events, repo)
+            captured_coverage: list[CoverageReport] = []
+            original_materialize = workflow.materialize_snapshot
+
+            @contextmanager
+            def capture_coverage(*args, **kwargs):
+                with original_materialize(*args, **kwargs) as materialized:
+                    captured_coverage.append(materialized.coverage)
+                    yield materialized
+
+            with mock.patch.object(
+                workflow, "materialize_snapshot", side_effect=capture_coverage
+            ):
+                workflow.run_review(
+                    ReviewRequest(repo, ReviewMode.QUICK),
+                    reviewer=reviewer,
+                    store=store,
+                )
+
+        coverage = captured_coverage[0]
+        self.assertIn("build/out.txt", coverage.requested_paths)
+        for item in coverage.dropped:
+            with self.subTest(dropped=item.path):
+                self.assertNotIn(
+                    item.path.encode(), reviewer.captured
+                )
+
+    def test_gitignored_change_during_review_is_notified_not_fatal(self) -> None:
+        from agent_review import workflow
+
+        class IgnoredWritingReviewer(FakeReviewer):
+            def __init__(self, events: list[str], repo: Path) -> None:
+                super().__init__(events)
+                self.repo = repo
+
+            def review(
+                self, *, cwd: Path, prompt: str, timeout: float
+            ) -> ReviewerOutput:
+                (self.repo / ".env").write_text(
+                    "TOKEN=ROTATED_DURING_REVIEW\n", encoding="utf-8"
+                )
+                return super().review(cwd=cwd, prompt=prompt, timeout=timeout)
+
+        notices: list[str] = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_dirty_repository(Path(temp_dir))
+            events: list[str] = []
+            reviewer = IgnoredWritingReviewer(events, repo)
+            store = FakeStore(events, repo)
+
+            workflow.run_review(
+                ReviewRequest(repo, ReviewMode.QUICK),
+                reviewer=reviewer,
+                store=store,
+                notify=notices.append,
+            )
+
+        self.assertIn("artifact", events)
+        self.assertTrue(
+            any("gitignored" in notice for notice in notices), notices
+        )
 
     def test_working_scope_endpoint_change_before_snapshot_never_reaches_reviewer(
         self,
@@ -724,7 +906,7 @@ class RunReviewTests(unittest.TestCase):
         self.assertEqual(events.count("fingerprint"), 2)
         self.assertNotIn("artifact", events)
 
-    def test_tree_change_takes_safety_precedence_and_discloses_only_count(self) -> None:
+    def test_tree_change_takes_safety_precedence_and_names_changed_components(self) -> None:
         original = RuntimeError("untrusted secret text")
         root, events, reviewer, store, patches = self._patched_run(
             reviewer_error=original, changed=True
@@ -735,7 +917,13 @@ class RunReviewTests(unittest.TestCase):
                 run_review(ReviewRequest(root, ReviewMode.QUICK), reviewer=reviewer, store=store)
 
         self.assertEqual(caught.exception.changed_count, 2)
-        self.assertEqual(str(caught.exception), "working tree changed during review (2 components)")
+        self.assertEqual(
+            caught.exception.changed_components, ("unstaged", "untracked")
+        )
+        self.assertEqual(
+            str(caught.exception),
+            "working tree changed during review (unstaged, untracked)",
+        )
         self.assertIs(caught.exception.__cause__, original)
         self.assertNotIn("artifact", events)
 
@@ -854,6 +1042,33 @@ class RunReviewTests(unittest.TestCase):
         self.assertGreater(events.index("discover"), events.index("diff"))
         self.assertGreater(events.index("store-init"), events.index("diff"))
         self.assertLess(events.index("store-init"), events.index("fingerprint"))
+
+    def test_reviewer_discovery_precedes_snapshot_and_fingerprint_window(self) -> None:
+        root, events, reviewer, store, patches = self._patched_run()
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], mock.patch(
+            "agent_review.workflow.discover_claude_code",
+            side_effect=lambda: events.append("discover") or reviewer,
+        ):
+            run_review(ReviewRequest(root, ReviewMode.QUICK), store=store)
+
+        self.assertLess(events.index("discover"), events.index("fingerprint"))
+        self.assertLess(events.index("discover"), events.index("snapshot-enter"))
+
+    def test_missing_reviewer_fails_before_any_snapshot_is_materialized(self) -> None:
+        root, events, reviewer, store, patches = self._patched_run()
+        missing = ClaudeExecutableNotFound("claude is not installed")
+
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6], patches[7], mock.patch(
+            "agent_review.workflow.discover_claude_code", side_effect=missing
+        ):
+            with self.assertRaises(ClaudeExecutableNotFound) as caught:
+                run_review(ReviewRequest(root, ReviewMode.QUICK), store=store)
+
+        self.assertIs(caught.exception, missing)
+        self.assertNotIn("snapshot-enter", events)
+        self.assertNotIn("fingerprint", events)
+        self.assertNotIn("artifact", events)
 
     def test_before_fingerprint_git_failure_remains_preflight_error(self) -> None:
         original = GitCommandError("before fingerprint failed safely")
@@ -1123,9 +1338,9 @@ class FakeClaudeIntegrationTests(unittest.TestCase):
             repo = initialize_dirty_repository(parent)
             fake = write_fake_claude(parent)
             original_path = os.environ.get("PATH", "")
-            original_capture = os.environ.get("AGENT_REVIEW_TEST_CAPTURE")
             environment = {
                 "PATH": f"{parent}{os.pathsep}{original_path}",
+                "TMPDIR": str(parent),
             }
             source_paths = (
                 repo / "src" / "main.py",
@@ -1143,7 +1358,6 @@ class FakeClaudeIntegrationTests(unittest.TestCase):
             with mock.patch.dict(os.environ, environment, clear=False):
                 for mode in ReviewMode:
                     capture_path = parent / f"capture-{mode.value}.json"
-                    os.environ["AGENT_REVIEW_TEST_CAPTURE"] = str(capture_path)
                     paths = run_review(
                         ReviewRequest(
                             repo,
@@ -1183,9 +1397,6 @@ class FakeClaudeIntegrationTests(unittest.TestCase):
                     )
 
             self.assertEqual(os.environ.get("PATH", ""), original_path)
-            self.assertEqual(
-                os.environ.get("AGENT_REVIEW_TEST_CAPTURE"), original_capture
-            )
             self.assertEqual(verify_code, 0)
             self.assertEqual(
                 [state.run.mode for _, state in results], list(ReviewMode)
@@ -1258,7 +1469,9 @@ class FakeClaudeIntegrationTests(unittest.TestCase):
             parent = Path(directory)
             repo = initialize_dirty_repository(parent)
             write_fake_claude(parent)
-            capture_path = parent / "capture.json"
+            (parent / "agent-review-test-bad-output").write_text(
+                "1", encoding="utf-8"
+            )
             original_path = os.environ.get("PATH", "")
             status_before = git(repo, "status", "--porcelain=v2", "-z")
             source_before = (repo / "src" / "main.py").read_bytes()
@@ -1268,8 +1481,7 @@ class FakeClaudeIntegrationTests(unittest.TestCase):
                 os.environ,
                 {
                     "PATH": f"{parent}{os.pathsep}{original_path}",
-                    "AGENT_REVIEW_TEST_CAPTURE": str(capture_path),
-                    "AGENT_REVIEW_TEST_BAD_OUTPUT": "1",
+                    "TMPDIR": str(parent),
                 },
                 clear=False,
             ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):

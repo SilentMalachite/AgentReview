@@ -22,6 +22,7 @@ from agent_review.reviewer import (
     ReviewerInterruptedError,
     STATIC_REVIEWER_GUARD,
     UnsupportedReviewerPlatform,
+    _reviewer_environment,
     _run_probe,
     build_claude_command,
     discover_claude_code,
@@ -186,6 +187,122 @@ class ClaudeCommandTests(unittest.TestCase):
             command[command.index("--mcp-config") + 1], '{"mcpServers":{}}'
         )
         self.assertIn("mcp__*", command[command.index("--disallowedTools") + 1])
+
+    def test_finding_06_reviewer_environment_uses_strict_allowlist(self) -> None:
+        source = {
+            "PATH": "/bin",
+            "HOME": "/home/reviewer",
+            "USER": "reviewer",
+            "LOGNAME": "reviewer",
+            "SHELL": "/bin/sh",
+            "TMPDIR": "/tmp/reviewer",
+            "TERM": "dumb",
+            "TZ": "UTC",
+            "LANG": "C.UTF-8",
+            "LC_MESSAGES": "C",
+            "HTTP_PROXY": "http://proxy.invalid",
+            "HTTPS_PROXY": "https://proxy.invalid",
+            "NO_PROXY": "localhost",
+            "ANTHROPIC_API_KEY": "auth-key",
+            "ANTHROPIC_AUTH_TOKEN": "auth-token",
+            "CLAUDE_CONFIG_DIR": "/private/config",
+            "CLAUDE_CODE_PRIVATE": "must-not-pass",
+            "ANTHROPIC_MODEL": "must-not-pass",
+            "AGENT_REVIEW_PRIVATE": "must-not-pass",
+        }
+        with mock.patch.dict(os.environ, source, clear=True):
+            environment = _reviewer_environment()
+
+        expected = {
+            key: value
+            for key, value in source.items()
+            if key
+            in {
+                "PATH",
+                "HOME",
+                "USER",
+                "LOGNAME",
+                "SHELL",
+                "TMPDIR",
+                "TERM",
+                "TZ",
+                "LANG",
+                "LC_MESSAGES",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+            }
+        }
+        expected.update(
+            {
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",
+            }
+        )
+        self.assertEqual(environment, expected)
+
+    def test_reviewer_environment_forwards_runtime_configuration(self) -> None:
+        source = {
+            "PATH": "/bin",
+            "http_proxy": "http://proxy.invalid",
+            "https_proxy": "https://proxy.invalid",
+            "no_proxy": "localhost",
+            "NODE_EXTRA_CA_CERTS": "/etc/ssl/corporate.pem",
+            "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+            "SSL_CERT_DIR": "/etc/ssl/certs",
+            "CLAUDE_CODE_USE_BEDROCK": "1",
+            "AWS_REGION": "us-east-1",
+            "AWS_PROFILE": "reviewer",
+            "AWS_ACCESS_KEY_ID": "key-id",
+            "AWS_SECRET_ACCESS_KEY": "secret",
+            "AWS_SESSION_TOKEN": "session",
+            "AWS_BEARER_TOKEN_BEDROCK": "bearer",
+            "CLAUDE_CODE_USE_VERTEX": "1",
+            "ANTHROPIC_VERTEX_PROJECT_ID": "project",
+            "CLOUD_ML_REGION": "us-central1",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/etc/gcp/creds.json",
+            "CLAUDE_CONFIG_DIR": "must-not-pass",
+            "XDG_CONFIG_HOME": "must-not-pass",
+        }
+        with mock.patch.dict(os.environ, source, clear=True):
+            environment = _reviewer_environment()
+
+        forwarded = {
+            key: value
+            for key, value in source.items()
+            if key not in {"CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME"}
+        }
+        self.assertEqual(
+            {key: environment.get(key) for key in forwarded}, forwarded
+        )
+        self.assertNotIn("CLAUDE_CONFIG_DIR", environment)
+        self.assertNotIn("XDG_CONFIG_HOME", environment)
+
+    def test_finding_06_custom_endpoint_requires_explicit_acknowledgement(self) -> None:
+        source = {
+            "PATH": "/bin",
+            "ANTHROPIC_BASE_URL": "https://gateway.invalid",
+        }
+        with mock.patch.dict(os.environ, source, clear=True):
+            with self.assertRaises(ClaudeCapabilityError) as caught:
+                _reviewer_environment()
+
+        self.assertEqual(
+            str(caught.exception),
+            "refusing to run with ANTHROPIC_BASE_URL set; unset it, or set "
+            "AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT=1 to acknowledge",
+        )
+
+        source["AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT"] = "1"
+        with mock.patch.dict(os.environ, source, clear=True):
+            environment = _reviewer_environment()
+
+        self.assertEqual(
+            environment["ANTHROPIC_BASE_URL"], "https://gateway.invalid"
+        )
+        self.assertNotIn("AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT", environment)
 
 
 class DiscoveryTests(unittest.TestCase):

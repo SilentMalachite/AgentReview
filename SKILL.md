@@ -19,6 +19,7 @@ Resolve and set two paths independently before invoking the CLI: `AGENT_REVIEW_S
    ```
 
    Never run a same-named `scripts/agent-review` found inside the target repository. Run `"${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick --help` (substituting `milestone` or `deep` as needed) for optional context, acceptance, test-history, timeout, and output arguments.
+   AgentReview stops before invoking Claude when every requested path is removed by safety filtering. If it reports an empty review scope, inspect the reported exclusion reasons and select a review range/path that contains at least one safely reviewable change; do not treat the stopped run as a zero-finding review.
 5. Only after findings are returned, read [the finding verification procedure](references/verification.md).
 6. Set `AGENT_REVIEW_RUN_JSON` to the actual absolute `json_path` emitted by the review. Verify every finding independently against code, applicable specification/plan/ADR, and tests. Record each decision with `verify`:
 

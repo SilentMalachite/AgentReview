@@ -10,6 +10,9 @@ import types
 import unittest
 from unittest import mock
 
+import agent_review.artifact as artifact
+import agent_review.models as models
+
 from agent_review.artifact import (
     ARTIFACT_SCHEMA_VERSION,
     AlreadyVerifiedError,
@@ -80,6 +83,11 @@ def make_run(*, pending: int = 2, run_id: str = "run-001") -> ReviewRun:
         reviewer="Claude Code",
         review_range="main..feature",
         context=("SPEC.md", "docs/plan.md"),
+        coverage=models.CoverageReport(
+            requested_paths=("src/ar-001.py", "production.env"),
+            reviewed_paths=("src/ar-001.py",),
+            dropped=(models.DroppedPath("production.env", "sensitive"),),
+        ),
         findings=findings,
     )
 
@@ -107,6 +115,16 @@ def exception_chain_text(error: BaseException) -> str:
 
 
 class RendererTests(unittest.TestCase):
+    def test_markdown_marks_unrecorded_coverage_distinctly_from_empty(self) -> None:
+        run = make_run(pending=1)
+        run.coverage = artifact.UNRECORDED_COVERAGE
+        state = ArtifactState(run=run, generation=1, status="OPEN")
+
+        markdown = render_markdown(state)
+
+        self.assertIn("Coverage was not recorded for this run.", markdown)
+        self.assertNotIn("Requested paths: (none)", markdown)
+
     def test_markdown_contains_complete_state_in_finding_order(self) -> None:
         run = make_run()
         record_verification(
@@ -128,6 +146,10 @@ class RendererTests(unittest.TestCase):
             "Reviewer: Claude Code",
             "Review range: main..feature",
             "Context: SPEC.md, docs/plan.md",
+            "## Coverage",
+            "Requested paths: src/ar-001.py, production.env",
+            "Reviewed paths: src/ar-001.py",
+            "Dropped path: production.env (sensitive)",
             "## Finding AR-001",
             "Severity: HIGH",
             "Category: correctness",
@@ -468,6 +490,64 @@ class ArtifactStoreTests(unittest.TestCase):
     def create(self, *, basename: str = "review") -> ArtifactPaths:
         return self.store.create(make_run(), basename=basename)
 
+    def test_finding_10_artifact_schema_is_v2(self) -> None:
+        self.assertEqual(ARTIFACT_SCHEMA_VERSION, 2)
+
+    def test_schema_v1_artifact_is_migrated_on_load_and_stays_verifiable(self) -> None:
+        paths = self.store.create(make_run(pending=1), basename="legacy-v1")
+        payload = json.loads(paths.json_path.read_text(encoding="utf-8"))
+        payload["schema_version"] = 1
+        payload["run"]["schema_version"] = 1
+        del payload["run"]["coverage"]
+        paths.json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        state = self.store.load(paths.json_path)
+
+        self.assertEqual(state.run.schema_version, ARTIFACT_SCHEMA_VERSION)
+        self.assertEqual(
+            state.run.coverage, models.CoverageReport((), (), ())
+        )
+
+        self.store.record(
+            paths.json_path,
+            "AR-001",
+            verdict=Verdict.VALID,
+            evidence="Primary evidence",
+            reasoning="Primary reasoning",
+            action="FIXED",
+        )
+        upgraded = json.loads(paths.json_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(upgraded["schema_version"], ARTIFACT_SCHEMA_VERSION)
+        self.assertEqual(
+            upgraded["run"]["schema_version"], ARTIFACT_SCHEMA_VERSION
+        )
+
+    def test_schema_v1_artifact_carrying_coverage_is_rejected(self) -> None:
+        paths = self.store.create(make_run(pending=1), basename="legacy-v1-bad")
+        payload = json.loads(paths.json_path.read_text(encoding="utf-8"))
+        payload["schema_version"] = 1
+        payload["run"]["schema_version"] = 1
+        paths.json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        with self.assertRaises(ArtifactFormatError):
+            self.store.load(paths.json_path)
+
+    def test_coverage_accepts_posix_legal_paths_rejected_by_finding_paths(self) -> None:
+        run = make_run(pending=1)
+        run.coverage = models.CoverageReport(
+            requested_paths=("a\\b.txt", "c:test.txt", "production.env"),
+            reviewed_paths=("a\\b.txt", "c:test.txt"),
+            dropped=(models.DroppedPath("production.env", "sensitive"),),
+        )
+
+        paths = self.store.create(run, basename="posix-legal-coverage")
+        reloaded = self.store.load(paths.json_path)
+
+        self.assertEqual(
+            reloaded.run.coverage.reviewed_paths, ("a\\b.txt", "c:test.txt")
+        )
+
     @staticmethod
     def fail_fsync_for_directory(
         target: Path,
@@ -503,6 +583,14 @@ class ArtifactStoreTests(unittest.TestCase):
         self.assertEqual(payload["schema_version"], ARTIFACT_SCHEMA_VERSION)
         self.assertEqual(payload["generation"], 1)
         self.assertEqual(payload["run"]["run_id"], "run-001")
+        self.assertEqual(
+            payload["run"]["coverage"],
+            {
+                "requested_paths": ["src/ar-001.py", "production.env"],
+                "reviewed_paths": ["src/ar-001.py"],
+                "dropped": [{"path": "production.env", "reason": "sensitive"}],
+            },
+        )
         self.assertIn("State generation: 1", markdown)
         self.assertEqual(loaded.run.run_id, "run-001")
         self.assertEqual(loaded.generation, 1)
@@ -1306,6 +1394,25 @@ class StrictLoadTests(unittest.TestCase):
         self.write(payload)
         with self.assertRaises(ArtifactFormatError):
             self.store.load(self.paths.json_path)
+
+    def test_finding_10_coverage_shape_paths_and_reasons_are_strict(self) -> None:
+        mutations = (
+            lambda coverage: coverage.update({"extra": True}),
+            lambda coverage: coverage["dropped"][0].update({"reason": "other"}),
+            lambda coverage: coverage.update({"reviewed_paths": ["../outside"]}),
+            lambda coverage: coverage.update({"requested_paths": ["src/ar-001.py"]}),
+        )
+        for index, mutate in enumerate(mutations):
+            with self.subTest(index=index):
+                paths = self.store.create(
+                    make_run(pending=1), basename=f"bad-coverage-{index}"
+                )
+                payload = json.loads(paths.json_path.read_text(encoding="utf-8"))
+                mutate(payload["run"]["coverage"])
+                paths.json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+                with self.assertRaises(ArtifactFormatError):
+                    self.store.load(paths.json_path)
 
     def test_duplicate_json_key_is_rejected(self) -> None:
         self.paths.json_path.write_text(

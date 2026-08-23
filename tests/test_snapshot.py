@@ -6,7 +6,9 @@ from pathlib import Path
 import shlex
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -51,7 +53,65 @@ def initialize_repository(parent: Path) -> Path:
     return repo
 
 
+class BlobBatchTimeoutTests(unittest.TestCase):
+    def test_blob_batch_read_times_out_instead_of_hanging(self) -> None:
+        module = importlib.import_module("agent_review.snapshot")
+        from agent_review.git_context import ReviewScope
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            scope = ReviewScope(
+                root=Path(temp_dir),
+                kind="working_tree",
+                label="working-tree:HEAD",
+                snapshot_revision="a" * 40,
+                changed_paths=(),
+                paths=(),
+                range_spec="HEAD",
+                diff_revision="a" * 40,
+            )
+            outcome: dict[str, BaseException | None] = {}
+
+            def stalled_command(disabled_hooks: Path, *args: str) -> list[str]:
+                return [
+                    sys.executable,
+                    "-c",
+                    "import time; time.sleep(20)",
+                ]
+
+            def worker() -> None:
+                try:
+                    with module._blob_batch_reader(scope) as read_blob:
+                        read_blob("b" * 40)
+                except BaseException as error:  # noqa: BLE001 - recorded for assertions
+                    outcome["error"] = error
+                else:
+                    outcome["error"] = None
+
+            with mock.patch.object(
+                module, "BLOB_BATCH_READ_TIMEOUT_SECONDS", 0.5, create=True
+            ), mock.patch.object(module, "_git_command", stalled_command):
+                worker_thread = threading.Thread(target=worker, daemon=True)
+                worker_thread.start()
+                worker_thread.join(timeout=10.0)
+
+            self.assertFalse(
+                worker_thread.is_alive(),
+                "blob batch read hung past its timeout",
+            )
+            self.assertIsInstance(outcome["error"], module.SnapshotError)
+
+
 class SensitivePathTests(unittest.TestCase):
+    def test_finding_05_env_suffix_and_infix_are_sensitive_without_env_py_false_positives(self) -> None:
+        from agent_review import snapshot
+
+        for path in ("production.env", "app.env", "staging.env.local"):
+            with self.subTest(path=path):
+                self.assertTrue(snapshot.is_sensitive_path(path))
+        for path in ("env.py", "environment.py"):
+            with self.subTest(path=path):
+                self.assertFalse(snapshot.is_sensitive_path(path))
+
     def test_sensitive_path_contract_is_casefolded_and_conservative(self) -> None:
         try:
             module = importlib.import_module("agent_review.snapshot")
@@ -141,6 +201,15 @@ class SensitivePathTests(unittest.TestCase):
         self.assertEqual(result.skipped_sensitive_count, 2)
         self.assertEqual(result.skipped_execution_config_count, 1)
         self.assertEqual(result.skipped_project_instruction_count, 1)
+        self.assertEqual(
+            tuple((item.path, item.reason) for item in result.dropped),
+            (
+                (".agents/skill.md", "execution-config"),
+                (".env.local", "sensitive"),
+                ("AGENTS.md", "project-instruction"),
+                ("secrets.json", "sensitive"),
+            ),
+        )
         rendered = repr(result)
         self.assertNotIn(".env.local", rendered)
         self.assertNotIn("secrets.json", rendered)
@@ -401,6 +470,109 @@ class PublicValueObjectTests(unittest.TestCase):
 
 
 class SnapshotMaterializationTests(unittest.TestCase):
+    def test_finding_12_blob_copy_and_ignore_checks_use_one_process_each(self) -> None:
+        from agent_review import git_context, snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+            for index in range(12):
+                (repo / f"file-{index:02d}.txt").write_text(
+                    f"content {index}\n", encoding="utf-8"
+                )
+            fixture_git(repo, "add", ".gitignore", "file-*.txt")
+            fixture_git(repo, "commit", "-q", "-m", "batch fixture")
+            scope = git_context.resolve_scope(
+                git_context.inspect_repository(repo), explicit_range="HEAD"
+            )
+            git_commands: list[tuple[str, ...]] = []
+            original_run_git = snapshot.run_git
+
+            def counting_run_git(repo, disabled_hooks, *args, **kwargs):
+                git_commands.append(tuple(args))
+                return original_run_git(
+                    repo, disabled_hooks, *args, **kwargs
+                )
+
+            self.assertTrue(hasattr(snapshot, "subprocess"))
+            with mock.patch.object(
+                snapshot, "run_git", side_effect=counting_run_git
+            ), mock.patch.object(
+                snapshot.subprocess,
+                "Popen",
+                wraps=snapshot.subprocess.Popen,
+            ) as popen:
+                with snapshot.materialize_snapshot(repo, scope):
+                    pass
+
+        cat_file_runs = [
+            call
+            for call in popen.call_args_list
+            if "cat-file" in call.args[0] and "--batch" in call.args[0]
+        ]
+        ignore_commands = [
+            command for command in git_commands if "check-ignore" in command
+        ]
+        self.assertEqual(len(cat_file_runs), 1)
+        self.assertEqual(len(ignore_commands), 1)
+        self.assertIn("-z", ignore_commands[0])
+        self.assertIn("--stdin", ignore_commands[0])
+
+    def test_finding_08_sensitive_delete_taints_only_matching_blob_destinations(self) -> None:
+        from agent_review import git_context, snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+            for name in ("a.py", "b.py", "c.py"):
+                (repo / name).write_text(f"{name} = 'base'\n", encoding="utf-8")
+            fixture_git(repo, "add", ".env", "a.py", "b.py", "c.py")
+            fixture_git(repo, "commit", "-q", "-m", "taint base")
+            fixture_git(repo, "rm", "-q", ".env")
+            for name in ("a.py", "b.py", "c.py"):
+                (repo / name).write_text(f"{name} = 'changed'\n", encoding="utf-8")
+
+            scope = git_context.resolve_scope(git_context.inspect_repository(repo))
+            filtered = snapshot.filter_sensitive_review_paths(scope, ())
+
+            self.assertEqual(filtered.diff_paths, ("a.py", "b.py", "c.py"))
+            with snapshot.materialize_snapshot(repo, scope) as materialized:
+                self.assertEqual(
+                    materialized.coverage.reviewed_paths,
+                    ("a.py", "b.py", "c.py"),
+                )
+                self.assertEqual(
+                    tuple(
+                        (item.path, item.reason)
+                        for item in materialized.coverage.dropped
+                    ),
+                    ((".env", "sensitive"),),
+                )
+
+    def test_finding_03_tracked_gitignored_change_remains_in_snapshot(self) -> None:
+        from agent_review import git_context, snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("tracked.log\n", encoding="utf-8")
+            (repo / "tracked.log").write_text("base\n", encoding="utf-8")
+            fixture_git(repo, "add", ".gitignore")
+            fixture_git(repo, "add", "-f", "tracked.log")
+            fixture_git(repo, "commit", "-q", "-m", "tracked ignored fixture")
+            (repo / "tracked.log").write_text("changed\n", encoding="utf-8")
+            scope = git_context.resolve_scope(git_context.inspect_repository(repo))
+
+            with snapshot.materialize_snapshot(repo, scope) as materialized:
+                self.assertEqual(
+                    (materialized.root / "tracked.log").read_text(encoding="utf-8"),
+                    "changed\n",
+                )
+                self.assertIn("tracked.log", materialized.coverage.reviewed_paths)
+                self.assertNotIn(
+                    "tracked.log",
+                    tuple(item.path for item in materialized.coverage.dropped),
+                )
+
     def test_staged_sensitive_to_public_rename_never_reaches_diff_or_snapshot(
         self,
     ) -> None:
@@ -422,7 +594,7 @@ class SnapshotMaterializationTests(unittest.TestCase):
             review_diff = git_context.build_diff(scope, filtered.diff_paths)
 
             self.assertEqual(filtered.diff_paths, ())
-            self.assertEqual(filtered.skipped_sensitive_count, 2)
+            self.assertEqual(filtered.skipped_sensitive_count, 1)
             self.assertNotIn(".env", repr(filtered))
             self.assertNotIn("public-config.txt", repr(filtered))
             self.assertNotIn(secret_content, review_diff)
@@ -438,6 +610,74 @@ class SnapshotMaterializationTests(unittest.TestCase):
                     (materialized.root / "public-config.txt").exists()
                 )
                 self.assertEqual(materialized.skipped_sensitive_count, 2)
+                self.assertEqual(
+                    tuple(
+                        (item.path, item.reason)
+                        for item in materialized.coverage.dropped
+                    ),
+                    (("public-config.txt", "rename-taint"),),
+                )
+
+    def test_revision_snapshot_skips_the_index_listing(self) -> None:
+        from agent_review import git_context
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / "tracked.txt").write_text("second\n", encoding="utf-8")
+            fixture_git(repo, "commit", "-q", "-am", "second")
+            context = git_context.inspect_repository(repo)
+            scope = git_context.resolve_scope(
+                context, explicit_range="HEAD~1..HEAD"
+            )
+
+            calls: list[tuple[str, ...]] = []
+            original = snapshot._git_read
+
+            def recording(repo_path, *args):
+                calls.append(args)
+                return original(repo_path, *args)
+
+            with mock.patch.object(snapshot, "_git_read", recording):
+                with snapshot.materialize_snapshot(repo, scope):
+                    pass
+
+        self.assertFalse(
+            [args for args in calls if args[:2] == ("ls-files", "--cached")],
+            "revision snapshot listed the index it never consults",
+        )
+
+    def test_rename_taint_reads_each_candidate_file_at_most_once(self) -> None:
+        from agent_review import git_context
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".env").write_bytes(b"SECRET=1\n")
+            (repo / "public-config.txt").write_bytes(b"public\n")
+            fixture_git(repo, "add", ".env", "public-config.txt")
+            fixture_git(repo, "commit", "-q", "-m", "rename fixture")
+            (repo / ".env").rename(repo / "renamed.env")
+            (repo / "public-config.txt").rename(repo / "renamed-public.txt")
+
+            scope = git_context.resolve_scope(
+                git_context.inspect_repository(repo)
+            )
+            reads: list[str] = []
+            original = snapshot._read_rooted_regular_file
+
+            def counting_read(root, relative, **kwargs):
+                reads.append(relative)
+                return original(root, relative, **kwargs)
+
+            with mock.patch.object(
+                snapshot, "_read_rooted_regular_file", counting_read
+            ):
+                snapshot._sensitive_rename_taint(scope)
+
+        self.assertEqual(
+            len(reads), len(set(reads)), f"duplicate blob reads: {reads}"
+        )
 
     def test_unstaged_public_to_sensitive_rename_never_reaches_diff_or_snapshot(
         self,
@@ -534,7 +774,7 @@ class SnapshotMaterializationTests(unittest.TestCase):
             review_diff = git_context.build_diff(scope, filtered.diff_paths)
 
             self.assertEqual(filtered.diff_paths, ())
-            self.assertEqual(filtered.skipped_sensitive_count, 2)
+            self.assertEqual(filtered.skipped_sensitive_count, 1)
             self.assertNotIn(secret_content, review_diff)
             with snapshot.materialize_snapshot(repo, scope) as materialized:
                 self.assertFalse(
@@ -665,7 +905,7 @@ class SnapshotMaterializationTests(unittest.TestCase):
                             (materialized.root / "public-config.txt").exists()
                         )
 
-    def test_instruction_source_label_escapes_non_utf8_and_newline_path(self) -> None:
+    def test_finding_02_instruction_context_rejects_c0_path(self) -> None:
         from agent_review import git_context
         from agent_review import snapshot
 
@@ -733,30 +973,11 @@ class SnapshotMaterializationTests(unittest.TestCase):
                 context, scope, extra_contexts=(relative,)
             )
 
-            try:
+            with self.assertRaises(snapshot.SnapshotError):
                 with snapshot.materialize_snapshot(
                     repo, scope, context_paths=context_paths
-                ) as materialized:
-                    neutral = (
-                        materialized.root
-                        / materialized.reviewer_context_paths[0]
-                    ).read_bytes()
-            except (UnicodeEncodeError, snapshot.SnapshotError):
-                self.fail(
-                    "non-UTF-8/newline instruction context was not materialized"
-                )
-
-        label, content = neutral.split(b"\n\n", 1)
-        rendered_label = label.decode("utf-8")
-        self.assertEqual(
-            rendered_label,
-            f"Source path: {json.dumps(relative, ensure_ascii=True)}",
-        )
-        self.assertEqual(
-            json.loads(rendered_label.removeprefix("Source path: ")),
-            relative,
-        )
-        self.assertEqual(content, instruction_content)
+                ):
+                    self.fail("C0 path was materialized")
 
     def test_materialized_snapshot_exposes_reviewer_visible_context_paths(self) -> None:
         from agent_review import git_context
@@ -833,110 +1054,82 @@ class SnapshotMaterializationTests(unittest.TestCase):
                 outside.read_text(encoding="utf-8"), "OUTSIDE UNCHANGED\n"
             )
 
-    def test_tree_path_validator_rejects_windows_host_reinterpretation(self) -> None:
+    def test_finding_02_tree_path_validator_uses_only_posix_safety_rules(self) -> None:
         from agent_review import snapshot
 
-        dangerous_paths = (
+        valid_paths = (
             r"C:\outside.txt",
             r"C:relative-drive.txt",
             r"\\server\share\outside.txt",
             r"..\outside.txt",
             r"nested\..\outside.txt",
             "CON",
-            "nested/aux.txt",
+            "src/aux.py",
             "file.txt:stream",
             "trailing.",
+            "trailing ",
+            'symbols<>:"|?*.txt',
         )
-        for relative in dangerous_paths:
+        for relative in valid_paths:
+            with self.subTest(relative=relative):
+                self.assertEqual(
+                    snapshot._validate_tree_path(relative).as_posix(), relative
+                )
+
+        unsafe_paths = (
+            "",
+            "/absolute",
+            "nested//file",
+            ".",
+            "..",
+            "nested/../file",
+            "nul-\x00-byte",
+            "line\nbreak",
+            "control-\x1f",
+        )
+        for relative in unsafe_paths:
             with self.subTest(relative=relative):
                 with self.assertRaises(snapshot.SnapshotError):
                     snapshot._validate_tree_path(relative)
 
-    def test_local_windows_component_contract_is_version_independent(self) -> None:
+    def test_finding_02_windows_component_rules_are_removed(self) -> None:
         from agent_review import snapshot
 
-        self.assertTrue(
-            hasattr(snapshot, "_is_windows_unsafe_component"),
-            "local Windows component validator is not implemented",
-        )
-        unsafe = (
-            "CON",
-            "con.txt",
-            "PRN.log",
-            "aux.tar.gz",
-            "NUL.any",
-            "COM1.txt",
-            "com9.log",
-            "COM¹.txt",
-            "com².log",
-            "COM³.any",
-            "LPT1",
-            "lpt9.any",
-            "LPT¹.txt",
-            "lpt².log",
-            "LPT³.any",
-            "CONIN$.txt",
-            "conout$.log",
-            'bad"name',
-            "bad*name",
-            "bad:name",
-            "bad<name",
-            "bad>name",
-            "bad?name",
-            "bad|name",
-            "bad/name",
-            r"bad\name",
-            "trailing.",
-            "trailing ",
-            "control-\x01",
-        )
-        for component in unsafe:
-            with self.subTest(component=component):
-                self.assertTrue(
-                    snapshot._is_windows_unsafe_component(
-                        component, allow_c0_controls=False
-                    )
-                )
+        self.assertFalse(hasattr(snapshot, "_is_windows_unsafe_component"))
+        self.assertFalse(hasattr(snapshot, "WINDOWS_FORBIDDEN_CHARS"))
+        self.assertFalse(hasattr(snapshot, "WINDOWS_DOS_DEVICE_NAMES"))
 
-        for component in ("regular.txt", "COM0.txt", "COM10.txt", "LPT10"):
-            with self.subTest(component=component):
-                self.assertFalse(
-                    snapshot._is_windows_unsafe_component(
-                        component, allow_c0_controls=False
-                    )
-                )
-        self.assertFalse(
-            snapshot._is_windows_unsafe_component(
-                "line\nbreak", allow_c0_controls=True
-            )
-        )
-        self.assertTrue(
-            snapshot._is_windows_unsafe_component(
-                "nul-\x00-byte", allow_c0_controls=True
-            )
-        )
-
-    def test_project_instruction_path_allows_only_git_valid_c0_controls(self) -> None:
+    def test_finding_02_project_instruction_paths_do_not_bypass_c0_rejection(self) -> None:
         from agent_review import snapshot
-
-        allowed = "line\nbreak/AGENTS.md"
-        self.assertEqual(snapshot._validate_tree_path(allowed).as_posix(), allowed)
 
         rejected = (
             "nul-\x00-byte/AGENTS.md",
-            "CON/AGENTS.md",
-            "nested./AGENTS.md",
-            "nested /AGENTS.md",
-            "bad:name/AGENTS.md",
-            r"bad\name/AGENTS.md",
+            "line\nbreak/AGENTS.md",
+            "tab\tbreak/AGENTS.md",
         )
         for relative in rejected:
             with self.subTest(relative=relative):
                 with self.assertRaises(snapshot.SnapshotError):
                     snapshot._validate_tree_path(relative)
 
-        with self.assertRaises(snapshot.SnapshotError):
-            snapshot._validate_tree_path("line\nbreak/ordinary.txt")
+    def test_finding_02_posix_aux_file_materializes_normally(self) -> None:
+        from agent_review import git_context, snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            auxiliary = repo / "src" / "aux.py"
+            auxiliary.parent.mkdir()
+            auxiliary.write_text("VALUE = 'base'\n", encoding="utf-8")
+            fixture_git(repo, "add", "src/aux.py")
+            fixture_git(repo, "commit", "-q", "-m", "add aux")
+            auxiliary.write_text("VALUE = 'changed'\n", encoding="utf-8")
+            scope = git_context.resolve_scope(git_context.inspect_repository(repo))
+
+            with snapshot.materialize_snapshot(repo, scope) as materialized:
+                self.assertEqual(
+                    (materialized.root / "src/aux.py").read_text(encoding="utf-8"),
+                    "VALUE = 'changed'\n",
+                )
 
     def test_unmodified_reserved_review_inputs_are_excluded_then_generated(self) -> None:
         from agent_review import git_context
@@ -1086,7 +1279,7 @@ class SnapshotMaterializationTests(unittest.TestCase):
                         ):
                             self.fail("ignored working context was accepted")
 
-    def test_revision_context_ignored_by_target_rules_fails_closed(self) -> None:
+    def test_finding_03_tracked_ignored_revision_contexts_are_preserved(self) -> None:
         from agent_review import git_context
         from agent_review import snapshot
 
@@ -1111,16 +1304,53 @@ class SnapshotMaterializationTests(unittest.TestCase):
                 context, explicit_range=f"{base}..{target}"
             )
 
-            for relative in ("ignored-context.md", "AGENTS.md"):
-                with self.subTest(relative=relative):
-                    contexts = snapshot.resolve_context_paths(
-                        context, scope, extra_contexts=(relative,)
-                    )
-                    with self.assertRaises(snapshot.InvalidContextPathError):
-                        with snapshot.materialize_snapshot(
-                            repo, scope, context_paths=contexts
-                        ):
-                            self.fail("ignored revision context was accepted")
+            contexts = snapshot.resolve_context_paths(
+                context,
+                scope,
+                extra_contexts=("ignored-context.md", "AGENTS.md"),
+            )
+            with snapshot.materialize_snapshot(
+                repo, scope, context_paths=contexts
+            ) as materialized:
+                self.assertEqual(
+                    (materialized.root / "ignored-context.md").read_text(
+                        encoding="utf-8"
+                    ),
+                    "TARGET IGNORED REGULAR\n",
+                )
+                instruction_path = materialized.reviewer_context_paths[1]
+                instruction = (materialized.root / instruction_path).read_text(
+                    encoding="utf-8"
+                )
+                self.assertIn("TARGET IGNORED INSTRUCTION", instruction)
+
+    def test_protected_ignored_path_is_reported_as_reviewed_not_dropped(self) -> None:
+        from agent_review import git_context
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / "build").mkdir()
+            (repo / "build" / "out.txt").write_text(
+                "tracked build output\n", encoding="utf-8"
+            )
+            (repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+            fixture_git(repo, "add", "-f", "build/out.txt", ".gitignore")
+            fixture_git(repo, "commit", "-q", "-m", "tracked build output")
+            fixture_git(repo, "rm", "-q", "--cached", "build/out.txt")
+
+            context = git_context.inspect_repository(repo)
+            scope = git_context.resolve_scope(context)
+            self.assertIn("build/out.txt", scope.changed_paths)
+
+            with snapshot.materialize_snapshot(repo, scope) as materialized:
+                present = (materialized.root / "build" / "out.txt").exists()
+                coverage = materialized.coverage
+
+        dropped = {item.path for item in coverage.dropped}
+        self.assertTrue(present)
+        self.assertNotIn("build/out.txt", dropped)
+        self.assertIn("build/out.txt", coverage.reviewed_paths)
 
     def test_snapshot_excludes_sensitive_runtime_ignored_instruction_and_symlink_files(self) -> None:
         from agent_review import git_context
@@ -1191,6 +1421,10 @@ class SnapshotMaterializationTests(unittest.TestCase):
                 self.assertEqual((root / "tracked.txt").read_text(), "current tracked\n")
                 self.assertEqual((root / "untracked.txt").read_text(), "current untracked\n")
                 self.assertEqual((root / "public.txt").read_text(), "public base\n")
+                self.assertEqual(
+                    (root / "ignored.log").read_text(),
+                    "IGNORED TRACKED CONTENT\n",
+                )
                 forbidden = (
                     ".git",
                     ".agent-review",
@@ -1213,7 +1447,6 @@ class SnapshotMaterializationTests(unittest.TestCase):
                     ".claude.json",
                     "AGENTS.md",
                     "docs/CLAUDE.md",
-                    "ignored.log",
                     "ignored.cache",
                     "internal-link",
                     "external-link",
@@ -1234,7 +1467,12 @@ class SnapshotMaterializationTests(unittest.TestCase):
                 self.assertGreaterEqual(materialized.skipped_execution_config_count, 5)
                 self.assertGreaterEqual(materialized.skipped_project_instruction_count, 2)
                 self.assertGreaterEqual(materialized.skipped_unsupported_count, 2)
-                self.assertGreaterEqual(materialized.skipped_ignored_count, 2)
+                # Nothing gitignored was withheld here: ignored.cache never
+                # entered the snapshot and ignored.log is tracked, so it stays.
+                self.assertEqual(materialized.skipped_ignored_count, 0)
+                for item in materialized.coverage.dropped:
+                    with self.subTest(dropped=item.path):
+                        self.assertFalse((root / item.path).exists())
 
                 materialized.write_review_inputs("safe brief\n", b"safe diff\n")
                 materialized.lock_read_only()
@@ -2199,7 +2437,82 @@ class SnapshotIOBoundaryTests(unittest.TestCase):
 
 
 class WorktreeFingerprintTests(unittest.TestCase):
-    def test_fingerprint_detects_tracked_staged_ignored_secret_and_symlink_changes(self) -> None:
+    def test_finding_09_fingerprint_comparison_names_changed_components(self) -> None:
+        from agent_review import snapshot
+
+        before = snapshot.WorktreeFingerprint(
+            _status_digest=b"status-before",
+            _unstaged_digest=b"unstaged",
+            _staged_digest=b"staged-before",
+            _untracked_digest=b"untracked",
+            untracked_file_count=0,
+        )
+        after = snapshot.WorktreeFingerprint(
+            _status_digest=b"status-after",
+            _unstaged_digest=b"unstaged",
+            _staged_digest=b"staged-after",
+            _untracked_digest=b"untracked",
+            untracked_file_count=0,
+        )
+
+        comparison = snapshot.compare_fingerprints(before, after)
+
+        self.assertEqual(comparison.changed_components, ("status", "staged"))
+        self.assertEqual(comparison.changed_count, 2)
+
+    def test_gitignored_changes_are_reported_without_invalidating_the_run(self) -> None:
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("ignored.cache\n", encoding="utf-8")
+            fixture_git(repo, "add", ".gitignore")
+            fixture_git(repo, "commit", "-q", "-m", "ignore cache")
+            ignored = repo / "ignored.cache"
+            ignored.write_text("first\n", encoding="utf-8")
+            before = snapshot.fingerprint_worktree(repo)
+            ignored.write_text("second\n", encoding="utf-8")
+            after = snapshot.fingerprint_worktree(repo)
+
+        comparison = snapshot.compare_fingerprints(before, after)
+
+        self.assertFalse(comparison.changed)
+        self.assertTrue(comparison.ignored_changed)
+
+    def test_unchanged_gitignored_files_are_not_reported(self) -> None:
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("ignored.cache\n", encoding="utf-8")
+            fixture_git(repo, "add", ".gitignore")
+            fixture_git(repo, "commit", "-q", "-m", "ignore cache")
+            (repo / "ignored.cache").write_text("stable\n", encoding="utf-8")
+            before = snapshot.fingerprint_worktree(repo)
+            after = snapshot.fingerprint_worktree(repo)
+
+        comparison = snapshot.compare_fingerprints(before, after)
+
+        self.assertFalse(comparison.changed)
+        self.assertFalse(comparison.ignored_changed)
+
+    def test_finding_09_ignored_untracked_changes_do_not_invalidate_fingerprint(self) -> None:
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("ignored.cache\n", encoding="utf-8")
+            fixture_git(repo, "add", ".gitignore")
+            fixture_git(repo, "commit", "-q", "-m", "ignore cache")
+            ignored = repo / "ignored.cache"
+            ignored.write_text("first\n", encoding="utf-8")
+            before = snapshot.fingerprint_worktree(repo)
+            ignored.write_text("second\n", encoding="utf-8")
+            after = snapshot.fingerprint_worktree(repo)
+
+        self.assertFalse(snapshot.compare_fingerprints(before, after).changed)
+
+    def test_fingerprint_detects_reviewable_layers_but_ignores_gitignored_changes(self) -> None:
         from agent_review import snapshot
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2227,8 +2540,9 @@ class WorktreeFingerprintTests(unittest.TestCase):
             secret_comparison = snapshot.compare_fingerprints(
                 first_secret, second_secret
             )
-            self.assertTrue(secret_comparison.changed)
-            self.assertGreaterEqual(secret_comparison.changed_count, 1)
+            self.assertFalse(secret_comparison.changed)
+            self.assertEqual(secret_comparison.changed_count, 0)
+            self.assertTrue(secret_comparison.ignored_changed)
 
             (repo / "pointer").symlink_to("first-target")
             first_link = snapshot.fingerprint_worktree(repo)
@@ -2240,7 +2554,13 @@ class WorktreeFingerprintTests(unittest.TestCase):
             )
 
         self.assertEqual(
-            set(vars(secret_comparison)), {"changed", "changed_count"}
+            set(vars(secret_comparison)),
+            {
+                "changed",
+                "changed_count",
+                "changed_components",
+                "ignored_changed",
+            },
         )
         self.assertNotIn(secret_name, repr(first_secret))
         self.assertNotIn("FIRST SECRET VALUE", repr(first_secret))

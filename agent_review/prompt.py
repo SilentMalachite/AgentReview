@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from agent_review.git_context import ReviewScope
-from agent_review.models import ReviewMode
+from agent_review.models import CoverageReport, ReviewMode
 
 
 class BriefRequest(Protocol):
@@ -155,13 +155,21 @@ def _path_items(paths: Sequence[str]) -> str:
     return "\n".join(json.dumps(path, ensure_ascii=True) for path in paths)
 
 
+def _dropped_counts(coverage: CoverageReport) -> str:
+    counts: dict[str, int] = {}
+    for item in coverage.dropped:
+        counts[item.reason] = counts.get(item.reason, 0) + 1
+    return "\n".join(
+        f"{reason}: {count}" for reason, count in sorted(counts.items())
+    )
+
+
 def build_brief(
     request: BriefRequest,
     scope: ReviewScope,
     *,
-    changed_paths: Sequence[str],
+    coverage: CoverageReport,
     context_paths: Sequence[str],
-    skipped_sensitive_count: int,
 ) -> str:
     """Render deterministic Markdown from already validated review inputs."""
     sections = (
@@ -169,12 +177,12 @@ def build_brief(
         _section("Objective", request.objective),
         _section("Review range", scope.label),
         _section("Change summary", request.change_summary),
-        _section("Changed paths", _path_items(changed_paths)),
+        _section("Changed paths", _path_items(coverage.reviewed_paths)),
         _section("Context paths", _path_items(context_paths)),
         _section("Acceptance criteria", "\n".join(request.acceptance_criteria)),
         _section("Tests already run", "\n".join(request.tests_run)),
         _section("Known concerns", "\n".join(request.known_concerns)),
-        _section("Skipped sensitive paths", str(skipped_sensitive_count)),
+        _section("Dropped paths by reason", _dropped_counts(coverage)),
     )
     return "# AgentReview Review Brief\n\n" + "\n\n".join(sections) + "\n"
 

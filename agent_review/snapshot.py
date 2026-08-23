@@ -9,10 +9,20 @@ import os
 from pathlib import PurePosixPath
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
-from typing import Iterator
+import threading
+from typing import Callable, Iterator
 
-from agent_review.git_context import RepositoryContext, ReviewScope, run_git
+from agent_review.git_context import (
+    RepositoryContext,
+    ReviewScope,
+    _git_command,
+    _git_environment,
+    isolated_git_session,
+    run_git,
+)
+from agent_review.models import CoverageReport, DroppedPath
 
 
 SECRET_NAMES = {
@@ -32,21 +42,6 @@ EXECUTION_CONFIG_DIRS = {".claude", ".codex", ".agents"}
 EXECUTION_CONFIG_FILES = {".mcp.json", ".claude.json"}
 PROJECT_INSTRUCTION_FILES = {"agents.md", "claude.md", "claude.local.md"}
 REVIEW_INPUT_FILES = {"review-brief.md", "review.diff"}
-WINDOWS_FORBIDDEN_CHARS = frozenset('<>:"/\\|?*')
-WINDOWS_DOS_DEVICE_NAMES = {
-    "con",
-    "prn",
-    "aux",
-    "nul",
-    "conin$",
-    "conout$",
-    *(f"com{index}" for index in range(1, 10)),
-    *(f"lpt{index}" for index in range(1, 10)),
-    *(f"com{digit}" for digit in "¹²³"),
-    *(f"lpt{digit}" for digit in "¹²³"),
-}
-
-
 class SnapshotError(RuntimeError):
     """Base error for preparing a safe reviewer snapshot."""
 
@@ -75,15 +70,31 @@ class _RootedSpecialFile(UnsupportedScopedFileError):
 class FilteredReviewPaths:
     diff_paths: tuple[str, ...]
     context_paths: tuple[str, ...]
-    skipped_sensitive_count: int
-    skipped_execution_config_count: int
-    skipped_project_instruction_count: int
+    dropped: tuple[DroppedPath, ...] = field(repr=False)
+
+    @property
+    def skipped_sensitive_count(self) -> int:
+        return sum(
+            item.reason in {"sensitive", "rename-taint"}
+            for item in self.dropped
+        )
+
+    @property
+    def skipped_execution_config_count(self) -> int:
+        return sum(item.reason == "execution-config" for item in self.dropped)
+
+    @property
+    def skipped_project_instruction_count(self) -> int:
+        return sum(item.reason == "project-instruction" for item in self.dropped)
 
 
 @dataclass
 class Snapshot:
     root: Path = field(repr=False)
     reviewer_context_paths: tuple[str, ...] = ()
+    coverage: CoverageReport = field(
+        default_factory=lambda: CoverageReport((), (), ())
+    )
     skipped_sensitive_count: int = 0
     skipped_execution_config_count: int = 0
     skipped_project_instruction_count: int = 0
@@ -136,11 +147,14 @@ class WorktreeFingerprint:
     _staged_digest: bytes = field(repr=False)
     _untracked_digest: bytes = field(repr=False)
     untracked_file_count: int
+    _ignored_digest: bytes = field(repr=False, default=b"")
+    ignored_file_count: int = 0
 
     def __repr__(self) -> str:
         return (
             "WorktreeFingerprint("
-            f"untracked_file_count={self.untracked_file_count})"
+            f"untracked_file_count={self.untracked_file_count}, "
+            f"ignored_file_count={self.ignored_file_count})"
         )
 
 
@@ -148,6 +162,8 @@ class WorktreeFingerprint:
 class FingerprintComparison:
     changed: bool
     changed_count: int
+    changed_components: tuple[str, ...] = ()
+    ignored_changed: bool = False
 
 
 def _casefolded_parts(relative: str | PurePosixPath) -> tuple[str, ...]:
@@ -159,6 +175,8 @@ def is_sensitive_path(relative: str | PurePosixPath) -> bool:
     return any(
         part in SECRET_DIRS
         or part in SECRET_NAMES
+        or part.endswith(".env")
+        or ".env." in part
         or part.endswith(SECRET_SUFFIXES)
         or any(part.startswith(prefix) for prefix in SECRET_NAMES)
         for part in parts
@@ -191,57 +209,114 @@ def filter_sensitive_review_paths(
     context_paths: Sequence[str | PurePosixPath],
 ) -> FilteredReviewPaths:
     rename_taint = _sensitive_rename_taint(scope)
-    sensitive_paths = set(rename_taint)
-    execution = 0
-    instructions = 0
+    dropped: list[DroppedPath] = []
+    dropped_keys: set[tuple[str, str]] = set()
 
     def filter_paths(
         paths: Sequence[str | PurePosixPath], *, allow_instructions: bool
     ) -> tuple[str, ...]:
-        nonlocal execution, instructions
         filtered: list[str] = []
         for raw_path in paths:
             path = PurePosixPath(raw_path).as_posix()
-            if is_sensitive_path(path) or path in rename_taint:
-                sensitive_paths.add(path)
-            elif _is_execution_config_path(path):
-                execution += 1
-            elif _is_project_instruction_path(path) and not allow_instructions:
-                instructions += 1
-            elif path not in filtered:
-                filtered.append(path)
+            reason = _classify_excluded_path(
+                path, scope.excluded_paths, rename_taint
+            )
+            if reason == "project-instruction" and allow_instructions:
+                reason = None
+            if reason is None:
+                if path not in filtered:
+                    filtered.append(path)
+                continue
+            key = (path, reason)
+            if key not in dropped_keys:
+                dropped_keys.add(key)
+                dropped.append(DroppedPath(path, reason))
         return tuple(filtered)
 
     return FilteredReviewPaths(
         diff_paths=filter_paths(scope.changed_paths, allow_instructions=False),
         context_paths=filter_paths(context_paths, allow_instructions=True),
-        skipped_sensitive_count=len(sensitive_paths),
-        skipped_execution_config_count=execution,
-        skipped_project_instruction_count=instructions,
+        dropped=tuple(dropped),
     )
 
 
 def _sensitive_rename_taint(scope: ReviewScope) -> frozenset[str]:
-    sources = frozenset(scope.rename_source_paths)
-    destinations = frozenset(scope.rename_destination_paths)
-    sensitive_sources = frozenset(path for path in sources if is_sensitive_path(path))
-    sensitive_destinations = frozenset(
-        path for path in destinations if is_sensitive_path(path)
-    )
+    source_blobs = dict(scope.rename_source_blobs) or {
+        path: None for path in scope.rename_source_paths
+    }
+    destination_blobs = dict(scope.rename_destination_blobs) or {
+        path: None for path in scope.rename_destination_paths
+    }
+    sensitive_sources = {
+        path for path in source_blobs if is_sensitive_path(path)
+    }
+    sensitive_destinations = {
+        path for path in destination_blobs if is_sensitive_path(path)
+    }
     tainted = set(sensitive_sources | sensitive_destinations)
+
+    worktree_blob_ids: dict[str, frozenset[str]] = {}
+
+    def blob_ids(path: str, oid: str | None) -> frozenset[str]:
+        if oid is not None:
+            return frozenset({oid})
+        if scope.kind != "working_tree":
+            return frozenset()
+        if path in worktree_blob_ids:
+            return worktree_blob_ids[path]
+        try:
+            content = _read_rooted_regular_file(
+                scope.root, path, allow_missing=True
+            )
+        except UnsupportedScopedFileError:
+            content = None
+        if content is None:
+            worktree_blob_ids[path] = frozenset()
+            return worktree_blob_ids[path]
+        header = f"blob {len(content)}\0".encode("ascii")
+        computed = frozenset(
+            {
+                hashlib.sha1(header + content, usedforsecurity=False).hexdigest(),
+                hashlib.sha256(header + content).hexdigest(),
+            }
+        )
+        worktree_blob_ids[path] = computed
+        return computed
+
+    sensitive_source_oids = frozenset(
+        oid
+        for path in sensitive_sources
+        for oid in blob_ids(path, source_blobs[path])
+    )
+    sensitive_destination_oids = frozenset(
+        oid
+        for path in sensitive_destinations
+        for oid in blob_ids(path, destination_blobs[path])
+    )
     if sensitive_sources:
-        tainted.update(destinations)
+        for path, oid in destination_blobs.items():
+            candidate_oids = blob_ids(path, oid)
+            if not candidate_oids or candidate_oids & sensitive_source_oids:
+                tainted.add(path)
     if sensitive_destinations:
-        tainted.update(sources)
+        for path, oid in source_blobs.items():
+            candidate_oids = blob_ids(path, oid)
+            if not candidate_oids or candidate_oids & sensitive_destination_oids:
+                tainted.add(path)
     return frozenset(tainted)
 
 
-def _git_result(repo: Path, *args: str):
+def _git_result(repo: Path, *args: str, input_data: bytes | None = None):
     result = None
     workspace_failed = False
     try:
-        with tempfile.TemporaryDirectory(prefix="agent-review-hooks-") as temp_dir:
-            result = run_git(repo, Path(temp_dir) / "disabled", *args)
+        with isolated_git_session() as disabled_hooks:
+            result = run_git(
+                repo,
+                disabled_hooks,
+                *args,
+                input_data=input_data,
+            )
     except (KeyboardInterrupt, SystemExit):
         raise
     except OSError:
@@ -251,6 +326,94 @@ def _git_result(repo: Path, *args: str):
             "isolated Git workspace could not be prepared safely"
         ) from None
     return result
+
+
+BLOB_BATCH_READ_TIMEOUT_SECONDS = 15.0
+
+
+@contextmanager
+def _blob_batch_reader(scope: ReviewScope) -> Iterator[Callable[[str], bytes]]:
+    process: subprocess.Popen[bytes] | None = None
+    body_failed = False
+    cleanup_failed = False
+    with isolated_git_session() as disabled_hooks:
+        command = _git_command(
+            disabled_hooks, "cat-file", "--batch"
+        )
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=scope.root,
+                env=_git_environment(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except OSError:
+            raise SnapshotError("Git blob batch could not execute") from None
+        assert process.stdin is not None
+        assert process.stdout is not None
+
+        def read_blob(oid: str) -> bytes:
+            read_failed = False
+            timed_out = False
+
+            def expire() -> None:
+                nonlocal timed_out
+                timed_out = True
+                process.kill()
+
+            watchdog = threading.Timer(BLOB_BATCH_READ_TIMEOUT_SECONDS, expire)
+            watchdog.start()
+            try:
+                process.stdin.write(oid.encode("ascii") + b"\n")
+                process.stdin.flush()
+                header = process.stdout.readline().rstrip(b"\n")
+                fields = header.split(b" ")
+                if len(fields) == 2 and fields[1] == b"missing":
+                    raise SnapshotError("Git blob batch reported a missing object")
+                if len(fields) != 3 or fields[1] != b"blob":
+                    raise SnapshotError("Git blob batch returned malformed data")
+                size = int(fields[2])
+                if size < 0:
+                    raise ValueError
+                content = process.stdout.read(size)
+                terminator = process.stdout.read(1)
+                if len(content) != size or terminator != b"\n":
+                    raise SnapshotError("Git blob batch returned truncated data")
+                return content
+            except SnapshotError:
+                if timed_out:
+                    raise SnapshotError("Git blob batch read timed out") from None
+                raise
+            except (OSError, ValueError, UnicodeError):
+                read_failed = True
+            finally:
+                watchdog.cancel()
+            if timed_out:
+                raise SnapshotError("Git blob batch read timed out") from None
+            if read_failed:
+                raise SnapshotError("Git blob batch read failed") from None
+            raise AssertionError("unreachable blob batch state")
+
+        try:
+            yield read_blob
+        except BaseException:
+            body_failed = True
+            raise
+        finally:
+            try:
+                process.stdin.close()
+                process.wait(timeout=15.0)
+            except (OSError, subprocess.TimeoutExpired):
+                cleanup_failed = True
+                process.kill()
+                process.wait()
+            finally:
+                process.stdout.close()
+            if not body_failed and (cleanup_failed or process.returncode != 0):
+                raise SnapshotError("Git blob batch terminated unexpectedly") from None
 
 
 def _git_read(repo: Path, *args: str):
@@ -445,8 +608,19 @@ def _hash_rooted_symlink(root: Path, relative: str) -> bytes:
 
 
 def _untracked_fingerprint(root: Path) -> tuple[bytes, int]:
-    result = _git_read(root, "ls-files", "--others", "-z")
-    records = sorted(path for path in result.stdout.split(b"\0") if path)
+    result = _git_read(root, "ls-files", "--others", "--exclude-standard", "-z")
+    return _fingerprint_records(root, result.stdout)
+
+
+def _ignored_fingerprint(root: Path) -> tuple[bytes, int]:
+    result = _git_read(
+        root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
+    )
+    return _fingerprint_records(root, result.stdout)
+
+
+def _fingerprint_records(root: Path, listing: bytes) -> tuple[bytes, int]:
+    records = sorted(path for path in listing.split(b"\0") if path)
     digest = hashlib.sha256()
     included_count = 0
     for encoded_relative in records:
@@ -498,12 +672,15 @@ def fingerprint_worktree(root: str | Path) -> WorktreeFingerprint:
         "--",
     ).stdout
     untracked_digest, untracked_count = _untracked_fingerprint(repository)
+    ignored_digest, ignored_count = _ignored_fingerprint(repository)
     return WorktreeFingerprint(
         _status_digest=_sha256(status),
         _unstaged_digest=_sha256(unstaged),
         _staged_digest=_sha256(staged),
         _untracked_digest=untracked_digest,
         untracked_file_count=untracked_count,
+        _ignored_digest=ignored_digest,
+        ignored_file_count=ignored_count,
     )
 
 
@@ -512,53 +689,40 @@ def compare_fingerprints(
 ) -> FingerprintComparison:
     before_components = (
         before._status_digest,
-        before._unstaged_digest,
         before._staged_digest,
+        before._unstaged_digest,
         before._untracked_digest,
     )
     after_components = (
         after._status_digest,
-        after._unstaged_digest,
         after._staged_digest,
+        after._unstaged_digest,
         after._untracked_digest,
     )
-    changed_count = sum(
-        left != right
-        for left, right in zip(before_components, after_components, strict=True)
+    labels = ("status", "staged", "unstaged", "untracked")
+    changed_components = tuple(
+        label
+        for label, left, right in zip(
+            labels, before_components, after_components, strict=True
+        )
+        if left != right
     )
     return FingerprintComparison(
-        changed=changed_count > 0, changed_count=changed_count
+        changed=bool(changed_components),
+        changed_count=len(changed_components),
+        changed_components=changed_components,
+        ignored_changed=before._ignored_digest != after._ignored_digest,
     )
-
-
-def _is_windows_unsafe_component(
-    component: str, *, allow_c0_controls: bool
-) -> bool:
-    if not component or component.endswith((".", " ")):
-        return True
-    if any(character in WINDOWS_FORBIDDEN_CHARS for character in component):
-        return True
-    controls = tuple(character for character in component if ord(character) < 32)
-    if "\x00" in controls or (controls and not allow_c0_controls):
-        return True
-    device_stem = component.split(".", 1)[0].rstrip(" ").casefold()
-    return device_stem in WINDOWS_DOS_DEVICE_NAMES
 
 
 def _validate_tree_path(relative: str) -> PurePosixPath:
     raw_parts = relative.split("/")
     path = PurePosixPath(relative)
-    allow_c0_controls = _is_project_instruction_path(relative)
     if (
         not relative
         or relative.startswith("/")
         or any(part in ("", ".", "..") for part in raw_parts)
-        or any(
-            _is_windows_unsafe_component(
-                part, allow_c0_controls=allow_c0_controls
-            )
-            for part in raw_parts
-        )
+        or any(ord(character) < 32 for character in relative)
         or path.is_absolute()
     ):
         raise SnapshotError("Git tree contains an unsafe path")
@@ -799,12 +963,14 @@ def _classify_excluded_path(
         return "excluded"
     if _matches_excluded_root(relative, excluded_roots):
         return "excluded"
-    if is_sensitive_path(relative) or relative in sensitive_rename_taint:
+    if is_sensitive_path(relative):
         return "sensitive"
+    if relative in sensitive_rename_taint:
+        return "rename-taint"
     if _is_execution_config_path(relative):
-        return "execution"
+        return "execution-config"
     if _is_project_instruction_path(relative):
-        return "instruction"
+        return "project-instruction"
     return None
 
 
@@ -838,9 +1004,13 @@ def _tree_entries(scope: ReviewScope) -> tuple[tuple[str, str, str, str], ...]:
     return tuple(entries)
 
 
-def _copy_blob(scope: ReviewScope, root: Path, oid: str, relative: str) -> None:
-    result = _git_read(scope.root, "cat-file", "blob", oid)
-    _write_file(root, relative, result.stdout)
+def _copy_blob(
+    root: Path,
+    oid: str,
+    relative: str,
+    read_blob: Callable[[str], bytes],
+) -> None:
+    _write_file(root, relative, read_blob(oid))
 
 
 def _copy_worktree_file(scope: ReviewScope, root: Path, relative: str) -> None:
@@ -853,43 +1023,63 @@ def _copy_worktree_file(scope: ReviewScope, root: Path, relative: str) -> None:
     _write_file(root, relative, content)
 
 
-def _is_ignored(scope: ReviewScope, snapshot_root: Path, relative: str) -> bool:
+def _ignored_paths(
+    scope: ReviewScope, snapshot_root: Path, relatives: Sequence[str]
+) -> set[str]:
+    paths = tuple(dict.fromkeys(relatives))
+    if not paths:
+        return set()
+    encoded = b"\0".join(os.fsencode(path) for path in paths) + b"\0"
     result = _git_result(
         scope.root,
         f"--work-tree={snapshot_root}",
         "check-ignore",
-        "--no-index",
-        "-q",
-        "--",
-        relative,
+        "-z",
+        "--stdin",
+        input_data=encoded,
     )
     if result.returncode not in (0, 1):
         raise SnapshotError("isolated Git ignore check failed")
-    return result.returncode == 0
+    return {
+        os.fsdecode(path) for path in result.stdout.split(b"\0") if path
+    }
 
 
 def _remove_ignored_files(
-    scope: ReviewScope, root: Path, ignored_paths: set[str]
-) -> None:
+    root: Path,
+    ignored_paths: set[str],
+    protected_paths: set[str],
+) -> set[str]:
+    """Delete ignored snapshot files and report which paths were withheld."""
+
+    removed: set[str] = set()
     files, _ = _snapshot_entries(root)
     for path in files:
         relative = path.relative_to(root).as_posix()
+        # Defensive only: review inputs are written after this runs, so nothing
+        # matches today. The guard keeps a future reordering from unlinking them.
         if relative.startswith(".agent-review-input/"):
             continue
-        if _is_ignored(scope, root, relative):
+        if relative in protected_paths:
+            continue
+        if relative in ignored_paths:
             path.unlink()
-            ignored_paths.add(relative)
+            removed.add(relative)
+    return removed
 
 
 def _reject_ignored_contexts(
-    scope: ReviewScope, root: Path, context_paths: Sequence[str]
+    ignored_paths: set[str], context_paths: Sequence[str]
 ) -> None:
-    if any(_is_ignored(scope, root, relative) for relative in context_paths):
+    if any(relative in ignored_paths for relative in context_paths):
         raise InvalidContextPathError("ignored context is not permitted")
 
 
 def _copy_instruction_context(
-    scope: ReviewScope, root: Path, context_paths: Sequence[str]
+    scope: ReviewScope,
+    root: Path,
+    context_paths: Sequence[str],
+    revision_contents: dict[str, bytes],
 ) -> dict[str, str]:
     instruction_paths = sorted(
         path for path in set(context_paths) if _is_project_instruction_path(path)
@@ -901,7 +1091,6 @@ def _copy_instruction_context(
         )
         for index, relative in enumerate(instruction_paths, start=1)
     }
-    tree_by_path = {entry[3]: entry for entry in _tree_entries(scope)}
     for relative, destination in destinations.items():
         if scope.kind == "working_tree":
             content = _read_rooted_regular_file(scope.root, relative)
@@ -910,12 +1099,11 @@ def _copy_instruction_context(
                     "project instruction context is unavailable"
                 )
         else:
-            entry = tree_by_path.get(relative)
-            if entry is None or entry[0] not in ("100644", "100755"):
+            content = revision_contents.get(relative)
+            if content is None:
                 raise InvalidContextPathError(
                     "project instruction is unavailable at the snapshot revision"
                 )
-            content = _git_read(scope.root, "cat-file", "blob", entry[2]).stdout
         rendered_source = json.dumps(relative, ensure_ascii=True)
         label = f"Source path: {rendered_source}\n\n".encode("utf-8")
         _write_file(root, destination, label + content)
@@ -1088,10 +1276,11 @@ def materialize_snapshot(
     )
     skipped: dict[str, set[str]] = {
         "sensitive": set(),
-        "execution": set(),
-        "instruction": set(),
+        "rename-taint": set(),
+        "execution-config": set(),
+        "project-instruction": set(),
         "unsupported": set(),
-        "ignored": set(),
+        "gitignored": set(),
         "excluded": set(),
     }
     _reject_unsupported_diff_layers(
@@ -1101,27 +1290,46 @@ def materialize_snapshot(
         root = Path(temp_dir)
         try:
             base_paths: set[str] = set()
-            for mode, object_type, oid, relative in _tree_entries(scope):
-                base_paths.add(relative)
-                category = _classify_excluded_path(
-                    relative, roots, sensitive_rename_taint
-                )
-                if category is not None:
-                    skipped[category].add(relative)
-                    continue
-                if mode == "120000" or object_type != "blob" or mode not in (
-                    "100644",
-                    "100755",
-                ):
-                    if _is_requested_scope_path(scope, relative):
-                        raise UnsupportedScopedFileError(
-                            "review scope contains an unsupported file type"
-                        )
-                    skipped["unsupported"].add(relative)
-                    continue
-                _copy_blob(scope, root, oid, relative)
+            revision_instruction_contents: dict[str, bytes] = {}
+            with _blob_batch_reader(scope) as read_blob:
+                for mode, object_type, oid, relative in _tree_entries(scope):
+                    base_paths.add(relative)
+                    if (
+                        scope.kind != "working_tree"
+                        and relative in normalized_context
+                        and _is_project_instruction_path(relative)
+                        and object_type == "blob"
+                        and mode in ("100644", "100755")
+                    ):
+                        revision_instruction_contents[relative] = read_blob(oid)
+                    category = _classify_excluded_path(
+                        relative, roots, sensitive_rename_taint
+                    )
+                    if category is not None:
+                        skipped[category].add(relative)
+                        continue
+                    if mode == "120000" or object_type != "blob" or mode not in (
+                        "100644",
+                        "100755",
+                    ):
+                        if _is_requested_scope_path(scope, relative):
+                            raise UnsupportedScopedFileError(
+                                "review scope contains an unsupported file type"
+                            )
+                        skipped["unsupported"].add(relative)
+                        continue
+                    _copy_blob(root, oid, relative, read_blob)
 
+            # Only working-tree snapshots copy index-backed files, so the
+            # listing stays out of revision scopes.
+            indexed_paths: set[str] = set()
             if scope.kind == "working_tree":
+                indexed = _git_read(scope.root, "ls-files", "--cached", "-z")
+                indexed_paths = {
+                    os.fsdecode(path)
+                    for path in indexed.stdout.split(b"\0")
+                    if path
+                }
                 untracked = _git_read(
                     scope.root,
                     "ls-files",
@@ -1132,12 +1340,6 @@ def materialize_snapshot(
                 untracked_paths = {
                     os.fsdecode(path)
                     for path in untracked.stdout.split(b"\0")
-                    if path
-                }
-                indexed = _git_read(scope.root, "ls-files", "--cached", "-z")
-                indexed_paths = {
-                    os.fsdecode(path)
-                    for path in indexed.stdout.split(b"\0")
                     if path
                 }
                 for relative in scope.changed_paths:
@@ -1157,39 +1359,65 @@ def materialize_snapshot(
                             "working-tree scope changed during snapshot preparation"
                         )
                     _copy_worktree_file(scope, root, relative)
-                ignored_untracked = _git_read(
-                    scope.root,
-                    "ls-files",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "-z",
-                )
-                skipped["ignored"].update(
-                    os.fsdecode(path)
-                    for path in ignored_untracked.stdout.split(b"\0")
-                    if path
-                )
 
-            _reject_ignored_contexts(scope, root, normalized_context)
+            materialized_files, _ = _snapshot_entries(root)
+            ignore_candidates = tuple(
+                path.relative_to(root).as_posix() for path in materialized_files
+            ) + tuple(normalized_context)
+            ignored_paths = _ignored_paths(scope, root, ignore_candidates)
+            _reject_ignored_contexts(ignored_paths, normalized_context)
+            skipped["gitignored"].update(
+                _remove_ignored_files(
+                    root,
+                    ignored_paths,
+                    base_paths | indexed_paths,
+                )
+            )
             _copy_regular_context(scope, root, normalized_context)
             instruction_destinations = _copy_instruction_context(
-                scope, root, normalized_context
+                scope,
+                root,
+                normalized_context,
+                revision_instruction_contents,
             )
-            _remove_ignored_files(scope, root, skipped["ignored"])
             materialized = Snapshot(
                 root=root,
                 reviewer_context_paths=tuple(
                     instruction_destinations.get(relative, relative)
                     for relative in normalized_context
                 ),
-                skipped_sensitive_count=len(skipped["sensitive"]),
-                skipped_execution_config_count=len(skipped["execution"]),
-                skipped_project_instruction_count=len(skipped["instruction"]),
+                coverage=_coverage_report(scope, skipped),
+                skipped_sensitive_count=len(
+                    skipped["sensitive"] | skipped["rename-taint"]
+                ),
+                skipped_execution_config_count=len(skipped["execution-config"]),
+                skipped_project_instruction_count=len(
+                    skipped["project-instruction"]
+                ),
                 skipped_unsupported_count=len(skipped["unsupported"]),
-                skipped_ignored_count=len(skipped["ignored"]),
+                skipped_ignored_count=len(skipped["gitignored"]),
                 skipped_excluded_count=len(skipped["excluded"]),
             )
             yield materialized
         finally:
             _restore_snapshot_permissions(root)
+
+
+def _coverage_report(
+    scope: ReviewScope, skipped: dict[str, set[str]]
+) -> CoverageReport:
+    dropped_by_path: dict[str, str] = {}
+    requested = tuple(scope.changed_paths)
+    requested_set = set(requested)
+    for reason, paths in skipped.items():
+        for path in paths & requested_set:
+            dropped_by_path.setdefault(path, reason)
+    return CoverageReport(
+        requested_paths=requested,
+        reviewed_paths=tuple(path for path in requested if path not in dropped_by_path),
+        dropped=tuple(
+            DroppedPath(path, dropped_by_path[path])
+            for path in requested
+            if path in dropped_by_path
+        ),
+    )

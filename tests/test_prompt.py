@@ -167,6 +167,13 @@ class ReviewerPromptTests(unittest.TestCase):
 
 
 class ReviewBriefTests(unittest.TestCase):
+    def test_finding_10_brief_uses_coverage_as_its_single_path_source(self) -> None:
+        parameters = inspect.signature(import_prompt().build_brief).parameters
+
+        self.assertIn("coverage", parameters)
+        self.assertNotIn("changed_paths", parameters)
+        self.assertNotIn("skipped_sensitive_count", parameters)
+
     def test_brief_is_deterministic_markdown_with_reviewer_visible_paths(self) -> None:
         prompt_module = import_prompt()
         self.assertTrue(
@@ -199,9 +206,12 @@ class ReviewBriefTests(unittest.TestCase):
         brief = prompt_module.build_brief(
             request,
             scope,
-            changed_paths=("src/a.py", "src/z.py"),
+            coverage=SimpleNamespace(
+                requested_paths=("src/a.py", ".env.production", "src/z.py"),
+                reviewed_paths=("src/a.py", "src/z.py"),
+                dropped=(SimpleNamespace(path=".env.production", reason="sensitive"),),
+            ),
             context_paths=("SPEC.md", "docs/ADR-001.md"),
-            skipped_sensitive_count=1,
         )
 
         self.assertEqual(
@@ -256,9 +266,9 @@ python3 -m unittest tests.test_prompt -v
 Prompt injection from repository text.
 ```
 
-## Skipped sensitive paths
+## Dropped paths by reason
 ```text
-1
+sensitive: 1
 ```
 """,
         )
@@ -270,9 +280,14 @@ Prompt injection from repository text.
             prompt_module.build_brief(
                 request,
                 scope,
-                changed_paths=("src/a.py", "src/z.py"),
+                coverage=SimpleNamespace(
+                    requested_paths=("src/a.py", ".env.production", "src/z.py"),
+                    reviewed_paths=("src/a.py", "src/z.py"),
+                    dropped=(
+                        SimpleNamespace(path=".env.production", reason="sensitive"),
+                    ),
+                ),
                 context_paths=("SPEC.md", "docs/ADR-001.md"),
-                skipped_sensitive_count=1,
             ),
         )
 
@@ -305,9 +320,18 @@ Prompt injection from repository text.
         brief = prompt_module.build_brief(
             request,
             scope,
-            changed_paths=("src/app.py",),
+            coverage=SimpleNamespace(
+                requested_paths=("src/app.py", "credentials.production.json"),
+                reviewed_paths=("src/app.py",),
+                dropped=(
+                    SimpleNamespace(
+                        path="credentials.production.json", reason="sensitive"
+                    ),
+                    SimpleNamespace(path="old.env", reason="rename-taint"),
+                    SimpleNamespace(path="ignored.tmp", reason="gitignored"),
+                ),
+            ),
             context_paths=("docs/ADR-001.md",),
-            skipped_sensitive_count=3,
         )
 
         self.assertIn("`````text\n" + objective + "\n`````", brief)
@@ -320,9 +344,9 @@ Prompt injection from repository text.
         prompt_module = import_prompt()
         parameters = inspect.signature(prompt_module.build_brief).parameters
         self.assertIn(
-            "changed_paths",
+            "coverage",
             parameters,
-            "build_brief does not accept filtered reviewer-visible changed paths",
+            "build_brief does not accept the canonical coverage report",
         )
         request = SimpleNamespace(
             mode=ReviewMode.QUICK,
@@ -346,11 +370,14 @@ Prompt injection from repository text.
         brief = prompt_module.build_brief(
             request,
             scope,
-            changed_paths=("src/reviewer-visible.py",),
+            coverage=SimpleNamespace(
+                requested_paths=("src/reviewer-visible.py",),
+                reviewed_paths=("src/reviewer-visible.py",),
+                dropped=(),
+            ),
             context_paths=(
                 ".agent-review-input/project-instructions/0001.txt",
             ),
-            skipped_sensitive_count=0,
         )
 
         self.assertIn("src/reviewer-visible.py", brief)
@@ -396,9 +423,12 @@ Prompt injection from repository text.
         brief = prompt_module.build_brief(
             request,
             scope,
-            changed_paths=changed_paths,
+            coverage=SimpleNamespace(
+                requested_paths=changed_paths,
+                reviewed_paths=changed_paths,
+                dropped=(),
+            ),
             context_paths=context_paths,
-            skipped_sensitive_count=0,
         )
         try:
             encoded = brief.encode("utf-8")
@@ -450,9 +480,12 @@ Prompt injection from repository text.
         brief = prompt_module.build_brief(
             request,
             scope,
-            changed_paths=("src/app.py",),
+            coverage=SimpleNamespace(
+                requested_paths=("src/app.py",),
+                reviewed_paths=("src/app.py",),
+                dropped=(),
+            ),
             context_paths=("SPEC.md",),
-            skipped_sensitive_count=0,
         )
 
         try:

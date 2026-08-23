@@ -79,6 +79,49 @@ _HELP_OPTION = re.compile(
     r"(?<![A-Za-z0-9_-])--[A-Za-z0-9][A-Za-z0-9_-]*(?![A-Za-z0-9_-])"
 )
 _OBSERVED_ERROR_SUBTYPE = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
+_REVIEWER_ENVIRONMENT_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TERM",
+        "TZ",
+        "LANG",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "CLAUDE_CODE_USE_VERTEX",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "CLOUD_ML_REGION",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    }
+)
 
 
 class _DuplicateJSONKey(ValueError):
@@ -116,6 +159,10 @@ class ClaudeExecutableNotFound(ReviewerError):
 
 class ClaudeCapabilityError(ReviewerError):
     """The installed Claude CLI cannot prove the required safety contract."""
+
+
+class ClaudeCustomEndpointError(ClaudeCapabilityError):
+    """A custom Anthropic endpoint was not explicitly acknowledged."""
 
 
 class ClaudeAuthenticationError(ReviewerError):
@@ -192,7 +239,22 @@ def build_claude_command(
 
 
 def _reviewer_environment() -> dict[str, str]:
-    environment = os.environ.copy()
+    custom_endpoint = os.environ.get("ANTHROPIC_BASE_URL")
+    if (
+        "ANTHROPIC_BASE_URL" in os.environ
+        and os.environ.get("AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT") != "1"
+    ):
+        raise ClaudeCustomEndpointError(
+            "refusing to run with ANTHROPIC_BASE_URL set; unset it, or set "
+            "AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT=1 to acknowledge"
+        )
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key in _REVIEWER_ENVIRONMENT_KEYS or key.startswith("LC_")
+    }
+    if custom_endpoint is not None:
+        environment["ANTHROPIC_BASE_URL"] = custom_endpoint
     environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     environment["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] = "1"
     return environment

@@ -88,10 +88,11 @@ AgentReview must:
 
 1. confirm execution occurs inside an appropriate Git repository;
 2. inspect repository status;
-3. determine the intended review scope/range;
-4. detect whether the Claude Code CLI is available;
-5. detect/report invocation or authentication failure clearly;
-6. establish a safe review-only invocation strategy.
+3. stop with a dedicated error when unresolved merge conflicts exist;
+4. determine the intended review scope/range;
+5. detect whether the Claude Code CLI is available;
+6. detect/report invocation or authentication failure clearly;
+7. establish a safe review-only invocation strategy.
 
 It must not modify the working tree during preflight.
 
@@ -111,6 +112,8 @@ AgentReview prepares a concise review brief containing, when applicable:
 - known concerns from the primary agent.
 
 The brief should guide Claude toward relevant evidence without forcing unnecessary full-repository exploration.
+
+AgentReview records the requested paths, the paths actually presented to the reviewer, and every dropped requested path with its exclusion reason. If no requested path remains reviewable, it must stop before invoking Claude Code instead of treating the empty review as success.
 
 ### 6.3 Reviewer Invocation
 
@@ -283,13 +286,15 @@ AgentReview must produce useful errors for at least:
 - reviewer timeout/interruption;
 - malformed/unparseable reviewer output;
 - unavailable review range;
+- an empty review scope after safety filtering;
+- unresolved merge conflicts;
 - test/validation failure.
 
 Reviewer failure must not damage the working tree.
 
 ## 10. Review Artifact
 
-A human-readable Markdown artifact is sufficient for v0.1.
+The JSON artifact is the canonical machine-readable record. A deterministic Markdown rendering is created for humans.
 
 Recommended structure:
 
@@ -299,6 +304,11 @@ Recommended structure:
 Mode:
 Reviewer:
 Review range:
+
+## Coverage
+Requested paths:
+Reviewed paths:
+Dropped paths and reasons:
 
 ## Finding AR-001
 Severity:
@@ -317,7 +327,7 @@ Commands:
 Results:
 ```
 
-The implementation may use an internal structured representation, but users must not be forced to adopt a complex external format for v0.1.
+Coverage must be persisted in both JSON and Markdown so a zero-finding result cannot hide omitted review scope.
 
 ## 11. CLI / Skill Interface
 

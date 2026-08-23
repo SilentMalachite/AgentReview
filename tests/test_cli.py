@@ -35,11 +35,19 @@ from agent_review.git_context import (
     InvalidReviewRange,
     NotGitRepository,
     ReviewRangeUnavailable,
+    UnresolvedMergeConflictError,
 )
-from agent_review.models import ReviewMode, ReviewRun, Verdict
+from agent_review.models import (
+    CoverageReport,
+    DroppedPath,
+    ReviewMode,
+    ReviewRun,
+    Verdict,
+)
 from agent_review.reviewer import (
     ClaudeAuthenticationError,
     ClaudeCapabilityError,
+    ClaudeCustomEndpointError,
     ClaudeExecutableNotFound,
     ClaudeInvocationError,
     ClaudeOutputError,
@@ -55,6 +63,7 @@ from agent_review.snapshot import (
     UnsupportedScopedFileError,
 )
 from agent_review.workflow import (
+    EmptyReviewScopeError,
     PostReviewFingerprintError,
     SnapshotCleanupError,
     SnapshotPreparationError,
@@ -196,17 +205,49 @@ class MainTests(unittest.TestCase):
     def _state(mode: ReviewMode = ReviewMode.QUICK) -> ArtifactState:
         return ArtifactState(
             ReviewRun(
-                schema_version=1,
+                schema_version=2,
                 run_id="ar-safe-run",
                 mode=mode,
                 reviewer="Claude Code",
                 review_range="working-tree:HEAD",
                 context=(),
+                coverage=CoverageReport(
+                    requested_paths=("src/app.py",),
+                    reviewed_paths=("src/app.py",),
+                    dropped=(),
+                ),
                 findings=[],
             ),
             generation=1,
             status="OPEN",
         )
+
+    def test_review_prints_workflow_notices_to_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ArtifactPaths(root / "review.json", root / "review.md")
+            fake_store = mock.Mock()
+            fake_store.load.return_value = self._state(ReviewMode.QUICK)
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+
+            def fake_run_review(request, notify=None):
+                self.assertIsNotNone(notify)
+                notify("gitignored files changed during the review")
+                return paths
+
+            with mock.patch(
+                "agent_review.cli.run_review", side_effect=fake_run_review
+            ), mock.patch(
+                "agent_review.cli.ArtifactStore", return_value=fake_store
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                stderr
+            ):
+                code = main(["quick", "--repo", str(root)])
+
+        self.assertEqual(code, 0)
+        self.assertIn("gitignored files changed during the review", stderr.getvalue())
+        self.assertNotIn("gitignored", stdout.getvalue())
 
     def test_review_builds_request_and_prints_only_structured_success(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -272,6 +313,11 @@ class MainTests(unittest.TestCase):
             ),
             (InvalidReviewRange("PRIVATE body"), "review range is invalid"),
             (InvalidReviewPath("PRIVATE body"), "review path is invalid"),
+            (
+                UnresolvedMergeConflictError(2),
+                "repository has unresolved merge conflicts (2 paths); "
+                "resolve them before review",
+            ),
             (GitCommandError("PRIVATE body"), "Git inspection failed"),
         )
 
@@ -294,6 +340,32 @@ class MainTests(unittest.TestCase):
                 self.assertNotIn("PRIVATE", stderr.getvalue())
                 self.assertNotIn("/secret", stderr.getvalue())
 
+    def test_finding_01_empty_scope_returns_range_exit_with_safe_counts(self) -> None:
+        error = EmptyReviewScopeError(
+            CoverageReport(
+                requested_paths=(".env", "production.env"),
+                reviewed_paths=(),
+                dropped=(
+                    DroppedPath(".env", "sensitive"),
+                    DroppedPath("production.env", "sensitive"),
+                ),
+            )
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch(
+            "agent_review.cli.run_review", side_effect=error
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(["quick", "--repo", "."])
+
+        self.assertEqual(code, 3)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(),
+            "agent-review: review scope is empty: all 2 changed paths were withheld "
+            "(sensitive=2)\n",
+        )
+
     def test_reviewer_failures_have_type_specific_content_free_diagnostics(self) -> None:
         cases = (
             (
@@ -310,6 +382,12 @@ class MainTests(unittest.TestCase):
                 ClaudeCapabilityError("PRIVATE body"),
                 4,
                 "Claude Code safety capabilities are unavailable",
+            ),
+            (
+                ClaudeCustomEndpointError("PRIVATE body"),
+                4,
+                "refusing to run with ANTHROPIC_BASE_URL set; unset it, or set "
+                "AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT=1 to acknowledge",
             ),
             (
                 UnsupportedReviewerPlatform("PRIVATE body"),
@@ -633,8 +711,8 @@ class MainTests(unittest.TestCase):
             (PostReviewFingerprintError(), "PostReviewFingerprintError"),
             (WorkingScopeVerificationError(), "WorkingScopeVerificationError"),
             (
-                WorkingTreeChangedError(3),
-                "WorkingTreeChangedError, changed_count=3",
+                WorkingTreeChangedError(("unstaged", "untracked")),
+                "WorkingTreeChangedError, changed=unstaged,untracked",
             ),
             (ArtifactSafetyError(), "ArtifactSafetyError"),
         )
@@ -741,7 +819,7 @@ class MainTests(unittest.TestCase):
                     unsafe_name,
                     (WorkingTreeChangedError,),
                     unsafe_methods,
-                )(3),
+                )(("status",)),
                 6,
                 "WorkingTreeChangedError",
             ),
@@ -789,26 +867,28 @@ class MainTests(unittest.TestCase):
                 self.assertNotIn("/secret/path", stderr.getvalue())
                 self.assertNotIn("TOKEN-123", stderr.getvalue())
 
-    def test_working_tree_changed_count_is_rendered_only_for_safe_exact_int(
+    def test_working_tree_changed_components_are_rendered_only_for_safe_tuple(
         self,
     ) -> None:
-        huge = 10**5000
         cases = (
-            (3, ", changed_count=3"),
-            (0, ", changed_count=0"),
-            (sys.maxsize, f", changed_count={sys.maxsize}"),
-            (True, ""),
-            (-1, ""),
+            (("status",), ", changed=status"),
+            (("staged", "unstaged"), ", changed=staged,unstaged"),
+            (("unstaged", "untracked"), ", changed=unstaged,untracked"),
+            ((), ""),
+            (("unstaged", "staged"), ""),
+            (("untracked", "unstaged"), ""),
+            (("unstaged", "unstaged"), ""),
+            (("private",), ""),
+            (["unstaged"], ""),
             (None, ""),
-            ("3", ""),
-            (sys.maxsize + 1, ""),
-            (huge, ""),
         )
 
-        for changed_count, suffix in cases:
-            with self.subTest(value_type=type(changed_count).__name__, suffix=suffix):
-                error = WorkingTreeChangedError(0)
-                error.changed_count = changed_count  # type: ignore[assignment]
+        for changed_components, suffix in cases:
+            with self.subTest(
+                value_type=type(changed_components).__name__, suffix=suffix
+            ):
+                error = WorkingTreeChangedError(("status",))
+                error.changed_components = changed_components  # type: ignore[assignment]
                 error.args = ("PRIVATE /secret/path TOKEN-123",)
                 stderr = io.StringIO()
                 with mock.patch(

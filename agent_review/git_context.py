@@ -1,9 +1,12 @@
 from collections.abc import Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
+from typing import Iterator
 
 
 class GitContextError(RuntimeError):
@@ -30,6 +33,39 @@ class InvalidReviewPath(GitContextError):
     """Raised when a requested path is outside the safe review scope."""
 
 
+class UnresolvedMergeConflictError(GitContextError):
+    """Raised when the work tree contains unresolved merge conflicts."""
+
+    def __init__(self, path_count: int) -> None:
+        self.path_count = path_count
+        super().__init__(
+            "repository has unresolved merge conflicts "
+            f"({path_count} paths); resolve them before review"
+        )
+
+
+_ACTIVE_DISABLED_HOOKS: ContextVar[Path | None] = ContextVar(
+    "agent_review_disabled_hooks", default=None
+)
+
+
+@contextmanager
+def isolated_git_session() -> Iterator[Path]:
+    """Reuse one disabled-hooks directory across a complete review run."""
+
+    active = _ACTIVE_DISABLED_HOOKS.get()
+    if active is not None:
+        yield active
+        return
+    with tempfile.TemporaryDirectory(prefix="agent-review-hooks-") as temp_dir:
+        disabled_hooks = Path(temp_dir) / "disabled"
+        token = _ACTIVE_DISABLED_HOOKS.set(disabled_hooks)
+        try:
+            yield disabled_hooks
+        finally:
+            _ACTIVE_DISABLED_HOOKS.reset(token)
+
+
 @dataclass(frozen=True)
 class GitResult:
     args: tuple[str, ...]
@@ -43,6 +79,7 @@ class RepositoryStatus:
     staged_paths: tuple[str, ...]
     unstaged_paths: tuple[str, ...]
     untracked_paths: tuple[str, ...]
+    unmerged_paths: tuple[str, ...] = ()
 
     @property
     def is_dirty(self) -> bool:
@@ -68,15 +105,19 @@ class ReviewScope:
     excluded_paths: tuple[str, ...] = (".agent-review",)
     rename_source_paths: tuple[str, ...] = field(default=(), repr=False)
     rename_destination_paths: tuple[str, ...] = field(default=(), repr=False)
+    rename_source_blobs: tuple[tuple[str, str | None], ...] = field(
+        default=(), repr=False
+    )
+    rename_destination_blobs: tuple[tuple[str, str | None], ...] = field(
+        default=(), repr=False
+    )
+    untracked_paths: tuple[str, ...] = field(default=(), repr=False)
+    object_directory: Path | None = field(default=None, repr=False)
+    object_format: str = field(default="sha1", repr=False)
 
 
-def run_git(
-    repo: Path,
-    disabled_hooks: Path,
-    *args: str,
-    timeout: float = 15.0,
-) -> GitResult:
-    command = [
+def _git_command(disabled_hooks: Path, *args: str) -> list[str]:
+    return [
         "git",
         "--no-pager",
         "--no-optional-locks",
@@ -90,8 +131,18 @@ def run_git(
         "submodule.recurse=false",
         *args,
     ]
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(
+
+
+def _git_environment(
+    *,
+    index_file: Path | None = None,
+    object_directory: Path | None = None,
+    alternate_object_directory: Path | None = None,
+) -> dict[str, str]:
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    environment.update(
         {
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
@@ -103,17 +154,59 @@ def run_git(
             "LC_ALL": "C",
         }
     )
+    if index_file is not None:
+        environment["GIT_INDEX_FILE"] = str(index_file)
+    if object_directory is not None:
+        environment["GIT_OBJECT_DIRECTORY"] = str(object_directory)
+    if alternate_object_directory is not None:
+        encoded = os.fsencode(alternate_object_directory)
+        quoted = ['"']
+        for byte in encoded:
+            if byte in (ord('"'), ord("\\")):
+                quoted.append("\\" + chr(byte))
+            elif 32 <= byte < 127:
+                quoted.append(chr(byte))
+            else:
+                quoted.append(f"\\{byte:03o}")
+        quoted.append('"')
+        environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = "".join(
+            quoted
+        )
+    return environment
+
+
+def run_git(
+    repo: Path,
+    disabled_hooks: Path,
+    *args: str,
+    timeout: float = 15.0,
+    input_data: bytes | None = None,
+    index_file: Path | None = None,
+    object_directory: Path | None = None,
+    alternate_object_directory: Path | None = None,
+) -> GitResult:
+    command = _git_command(disabled_hooks, *args)
+    env = _git_environment(
+        index_file=index_file,
+        object_directory=object_directory,
+        alternate_object_directory=alternate_object_directory,
+    )
+    input_options = (
+        {"stdin": subprocess.DEVNULL}
+        if input_data is None
+        else {"input": input_data}
+    )
     try:
         completed = subprocess.run(
             command,
             cwd=repo,
             shell=False,
-            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
             timeout=timeout,
             env=env,
+            **input_options,
         )
     except subprocess.TimeoutExpired:
         raise GitCommandError("isolated Git command timed out") from None
@@ -137,6 +230,7 @@ def _parse_status(output: bytes) -> RepositoryStatus:
     staged: set[str] = set()
     unstaged: set[str] = set()
     untracked: set[str] = set()
+    unmerged: set[str] = set()
     records = output.split(b"\0")
     index = 0
     while index < len(records):
@@ -165,6 +259,7 @@ def _parse_status(output: bytes) -> RepositoryStatus:
             fields = record.split(b" ", 10)
             path = fields[10]
             paths = (path,)
+            unmerged.add(os.fsdecode(path))
         if xy[:1] != b".":
             staged.update(os.fsdecode(item) for item in paths)
         if xy[1:] != b".":
@@ -173,13 +268,13 @@ def _parse_status(output: bytes) -> RepositoryStatus:
         staged_paths=tuple(sorted(staged)),
         unstaged_paths=tuple(sorted(unstaged)),
         untracked_paths=tuple(sorted(untracked)),
+        unmerged_paths=tuple(sorted(unmerged)),
     )
 
 
 def inspect_repository(repo: Path) -> RepositoryContext:
     requested = Path(repo).resolve()
-    with tempfile.TemporaryDirectory(prefix="agent-review-hooks-") as temp_dir:
-        disabled_hooks = Path(temp_dir) / "disabled"
+    with isolated_git_session() as disabled_hooks:
         root_result = run_git(
             requested,
             disabled_hooks,
@@ -203,12 +298,58 @@ def inspect_repository(repo: Path) -> RepositoryContext:
         )
     if status_result.returncode != 0:
         raise _command_error(status_result)
-    return RepositoryContext(root=root, status=_parse_status(status_result.stdout))
+    status = _parse_status(status_result.stdout)
+    if status.unmerged_paths:
+        raise UnresolvedMergeConflictError(len(status.unmerged_paths))
+    return RepositoryContext(root=root, status=status)
 
 
-def _isolated_git(repo: Path, *args: str) -> GitResult:
-    with tempfile.TemporaryDirectory(prefix="agent-review-hooks-") as temp_dir:
-        return run_git(repo, Path(temp_dir) / "disabled", *args)
+def _isolated_git(
+    repo: Path,
+    *args: str,
+    input_data: bytes | None = None,
+    index_file: Path | None = None,
+    object_directory: Path | None = None,
+    alternate_object_directory: Path | None = None,
+) -> GitResult:
+    with isolated_git_session() as disabled_hooks:
+        return run_git(
+            repo,
+            disabled_hooks,
+            *args,
+            input_data=input_data,
+            index_file=index_file,
+            object_directory=object_directory,
+            alternate_object_directory=alternate_object_directory,
+        )
+
+
+def _resolve_object_storage(repo: Path) -> tuple[Path, str]:
+    result = _isolated_git(
+        repo,
+        "rev-parse",
+        "--git-path",
+        "objects",
+        "--show-object-format",
+    )
+    if result.returncode != 0:
+        raise _command_error(result)
+    lines = result.stdout.splitlines()
+    if len(lines) != 2:
+        raise GitCommandError("Git returned malformed object storage data")
+    rendered = Path(os.fsdecode(lines[0]))
+    try:
+        object_format = lines[1].decode("ascii")
+    except UnicodeDecodeError:
+        raise GitCommandError("Git returned malformed object storage data") from None
+    if object_format not in {"sha1", "sha256"}:
+        raise GitCommandError("Git returned unsupported object format")
+    object_directory = (
+        (repo / rendered).resolve()
+        if not rendered.is_absolute()
+        else rendered.resolve()
+    )
+    return object_directory, object_format
 
 
 def _try_resolve_commit(repo: Path, revision: str) -> str | None:
@@ -228,7 +369,10 @@ def _git_pathspecs(
     included_paths: tuple[str, ...], excluded_paths: tuple[str, ...]
 ) -> tuple[str, ...]:
     included = (
-        tuple(f":(top,literal){path}" for path in included_paths)
+        tuple(
+            "." if path == "." else f":(top,literal){path}"
+            for path in included_paths
+        )
         if included_paths
         else (".",)
     )
@@ -292,14 +436,31 @@ def _changed_paths(
     )
 
 
-def _raw_rename_endpoints(
+def _raw_blob_oid(value: bytes) -> str | None:
+    """Decode one raw-diff blob OID field, treating the null OID as absent."""
+
+    if not value or set(value) == {ord("0")}:
+        return None
+    try:
+        decoded = value.decode("ascii")
+    except UnicodeDecodeError:
+        raise GitCommandError("Git returned malformed raw diff data") from None
+    if any(character not in "0123456789abcdef" for character in decoded):
+        raise GitCommandError("Git returned malformed raw diff data")
+    return decoded
+
+
+def _raw_blob_endpoints(
     output: bytes,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return directional endpoints from a --raw -z diff without inference."""
+) -> tuple[
+    tuple[tuple[str, str | None], ...],
+    tuple[tuple[str, str | None], ...],
+]:
+    """Return candidate endpoints together with their known Git blob OIDs."""
 
     records = output.split(b"\0")
-    sources: set[str] = set()
-    destinations: set[str] = set()
+    sources: dict[str, str | None] = {}
+    destinations: dict[str, str | None] = {}
     index = 0
     while index < len(records):
         metadata = records[index]
@@ -312,7 +473,7 @@ def _raw_rename_endpoints(
             or not fields[0].startswith(b":")
             or len(fields[0]) != 7
             or len(fields[1]) != 6
-            or fields[4] not in {b"A", b"D", b"M", b"T"}
+            or fields[4] not in {b"A", b"D", b"M", b"T", b"U"}
             or index >= len(records)
             or not records[index]
         ):
@@ -320,11 +481,15 @@ def _raw_rename_endpoints(
         path = records[index]
         index += 1
         relative = os.fsdecode(path)
+
         if fields[4] == b"D":
-            sources.add(relative)
+            sources[relative] = _raw_blob_oid(fields[2])
         else:
-            destinations.add(relative)
-    return tuple(sorted(sources)), tuple(sorted(destinations))
+            destinations[relative] = _raw_blob_oid(fields[3])
+    return (
+        tuple(sorted(sources.items())),
+        tuple(sorted(destinations.items())),
+    )
 
 
 def _raw_diff_result(repo: Path, *args: str) -> GitResult:
@@ -339,10 +504,16 @@ def _revision_rename_candidate_paths(
     kind: str,
     diff_revision: str,
     excluded_paths: tuple[str, ...],
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, str | None], ...],
+    tuple[tuple[str, str | None], ...],
+]:
     pathspecs = _git_pathspecs((), excluded_paths)
     common = (
         "--raw",
+        "--abbrev=64",
         "-z",
         "--no-renames",
         "--no-ext-diff",
@@ -369,16 +540,28 @@ def _revision_rename_candidate_paths(
             "--",
             *pathspecs,
         )
-    return _raw_rename_endpoints(result.stdout)
+    source_blobs, destination_blobs = _raw_blob_endpoints(result.stdout)
+    return (
+        tuple(path for path, _ in source_blobs),
+        tuple(path for path, _ in destination_blobs),
+        source_blobs,
+        destination_blobs,
+    )
 
 
 def _working_tree_rename_candidate_paths(
     context: RepositoryContext,
     excluded_paths: tuple[str, ...],
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, str | None], ...],
+    tuple[tuple[str, str | None], ...],
+]:
     pathspecs = _git_pathspecs((), excluded_paths)
     common = (
         "--raw",
+        "--abbrev=64",
         "-z",
         "--no-renames",
         "--no-ext-diff",
@@ -400,18 +583,24 @@ def _working_tree_rename_candidate_paths(
         "--",
         *pathspecs,
     )
-    staged_sources, staged_destinations = _raw_rename_endpoints(staged.stdout)
-    unstaged_sources, unstaged_destinations = _raw_rename_endpoints(
+    staged_sources, staged_destinations = _raw_blob_endpoints(staged.stdout)
+    unstaged_sources, unstaged_destinations = _raw_blob_endpoints(
         unstaged.stdout
     )
-    sources = set(staged_sources)
-    sources.update(unstaged_sources)
-    destinations = set(staged_destinations)
-    destinations.update(unstaged_destinations)
-    destinations.update(
-        _filter_paths(context.status.untracked_paths, (), excluded_paths)
+    source_blobs = dict(staged_sources)
+    source_blobs.update(unstaged_sources)
+    destination_blobs = dict(staged_destinations)
+    destination_blobs.update(unstaged_destinations)
+    for path in _filter_paths(context.status.untracked_paths, (), excluded_paths):
+        destination_blobs.setdefault(path, None)
+    sorted_sources = tuple(sorted(source_blobs.items()))
+    sorted_destinations = tuple(sorted(destination_blobs.items()))
+    return (
+        tuple(path for path, _ in sorted_sources),
+        tuple(path for path, _ in sorted_destinations),
+        sorted_sources,
+        sorted_destinations,
     )
-    return tuple(sorted(sources)), tuple(sorted(destinations))
 
 
 def _parse_explicit_range(review_range: str) -> tuple[str, tuple[str, ...]]:
@@ -490,6 +679,8 @@ def _normalize_review_paths(
     root: Path,
     paths: Sequence[str | Path],
     exclusions: tuple[str, ...],
+    *,
+    require_exists: bool = True,
 ) -> tuple[str, ...]:
     normalized_paths: list[str] = []
     for raw_path in paths:
@@ -514,7 +705,7 @@ def _normalize_review_paths(
         else:
             relative = supplied
         candidate = root / relative
-        if not candidate.exists() and not candidate.is_symlink():
+        if require_exists and not candidate.exists() and not candidate.is_symlink():
             raise InvalidReviewPath(f"review path {str(raw_path)!r} does not exist")
         normalized = relative.as_posix()
         if any(_matches_excluded_path(normalized, excluded) for excluded in exclusions):
@@ -524,6 +715,47 @@ def _normalize_review_paths(
         if normalized not in normalized_paths:
             normalized_paths.append(normalized)
     return tuple(normalized_paths)
+
+
+def _validate_working_review_paths(
+    root: Path, normalized_paths: tuple[str, ...]
+) -> None:
+    for path in normalized_paths:
+        candidate = root / path
+        if not candidate.exists() and not candidate.is_symlink():
+            raise InvalidReviewPath(f"review path {path!r} does not exist")
+
+
+def _validate_revision_review_paths(
+    root: Path,
+    snapshot_revision: str,
+    normalized_paths: tuple[str, ...],
+) -> None:
+    if not normalized_paths:
+        return
+    result = _isolated_git(
+        root,
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        snapshot_revision,
+        "--",
+        *tuple(
+            "." if path == "." else f":(top,literal){path}"
+            for path in normalized_paths
+        ),
+    )
+    if result.returncode != 0:
+        raise _command_error(result)
+    tree_paths = tuple(
+        os.fsdecode(path) for path in result.stdout.split(b"\0") if path
+    )
+    for requested in normalized_paths:
+        if not any(_matches_path_root(path, requested) for path in tree_paths):
+            raise InvalidReviewPath(
+                f"review path {requested!r} does not exist in snapshot revision"
+            )
 
 
 def _filter_paths(
@@ -589,7 +821,13 @@ def resolve_scope(
     output_dir: str | Path | None = None,
 ) -> ReviewScope:
     exclusions = _output_exclusions(context.root, output_dir)
-    normalized_paths = _normalize_review_paths(context.root, paths, exclusions)
+    normalized_paths = _normalize_review_paths(
+        context.root, paths, exclusions, require_exists=False
+    )
+    # Only the working-tree untracked diff needs the object store, so the probe
+    # stays out of every revision scope.
+    object_directory: Path | None = None
+    object_format = "sha1"
     if explicit_range is not None:
         kind, revisions = _parse_explicit_range(explicit_range)
         resolved_revisions = tuple(
@@ -601,12 +839,20 @@ def resolve_scope(
             revision for revision in resolved_revisions if revision is not None
         )
         snapshot_revision = resolved[-1]
+        _validate_revision_review_paths(
+            context.root, snapshot_revision, normalized_paths
+        )
         if kind == "single_commit":
             diff_revision = snapshot_revision
         else:
             separator = "..." if kind == "three_dot" else ".."
             diff_revision = f"{resolved[0]}{separator}{resolved[1]}"
-        rename_sources, rename_destinations = _revision_rename_candidate_paths(
+        (
+            rename_sources,
+            rename_destinations,
+            rename_source_blobs,
+            rename_destination_blobs,
+        ) = _revision_rename_candidate_paths(
             context.root, kind, diff_revision, exclusions
         )
         return ReviewScope(
@@ -627,11 +873,16 @@ def resolve_scope(
             excluded_paths=exclusions,
             rename_source_paths=rename_sources,
             rename_destination_paths=rename_destinations,
+            rename_source_blobs=rename_source_blobs,
+            rename_destination_blobs=rename_destination_blobs,
+            object_directory=object_directory,
+            object_format=object_format,
         )
     head = _try_resolve_commit(context.root, "HEAD")
     if head is None:
         raise ReviewRangeUnavailable("repository has no commits; review range unavailable")
     if context.status.is_dirty:
+        _validate_working_review_paths(context.root, normalized_paths)
         changed_paths = tuple(
             sorted(
                 set(context.status.staged_paths)
@@ -640,9 +891,13 @@ def resolve_scope(
             )
         )
         changed_paths = _filter_paths(changed_paths, normalized_paths, exclusions)
-        rename_sources, rename_destinations = _working_tree_rename_candidate_paths(
-            context, exclusions
-        )
+        (
+            rename_sources,
+            rename_destinations,
+            rename_source_blobs,
+            rename_destination_blobs,
+        ) = _working_tree_rename_candidate_paths(context, exclusions)
+        object_directory, object_format = _resolve_object_storage(context.root)
         return ReviewScope(
             root=context.root,
             kind="working_tree",
@@ -655,8 +910,16 @@ def resolve_scope(
             excluded_paths=exclusions,
             rename_source_paths=rename_sources,
             rename_destination_paths=rename_destinations,
+            rename_source_blobs=rename_source_blobs,
+            rename_destination_blobs=rename_destination_blobs,
+            untracked_paths=_filter_paths(
+                context.status.untracked_paths, normalized_paths, exclusions
+            ),
+            object_directory=object_directory,
+            object_format=object_format,
         )
 
+    _validate_revision_review_paths(context.root, head, normalized_paths)
     upstream = _try_resolve_commit(context.root, "@{upstream}")
     if upstream is not None:
         ahead_result = _isolated_git(
@@ -667,10 +930,13 @@ def resolve_scope(
         if int(ahead_result.stdout.strip()) > 0:
             range_spec = "@{upstream}...HEAD"
             diff_revision = f"{upstream}...{head}"
-            rename_sources, rename_destinations = (
-                _revision_rename_candidate_paths(
-                    context.root, "three_dot", diff_revision, exclusions
-                )
+            (
+                rename_sources,
+                rename_destinations,
+                rename_source_blobs,
+                rename_destination_blobs,
+            ) = _revision_rename_candidate_paths(
+                context.root, "three_dot", diff_revision, exclusions
             )
             return ReviewScope(
                 root=context.root,
@@ -690,13 +956,22 @@ def resolve_scope(
                 excluded_paths=exclusions,
                 rename_source_paths=rename_sources,
                 rename_destination_paths=rename_destinations,
+                rename_source_blobs=rename_source_blobs,
+                rename_destination_blobs=rename_destination_blobs,
+                object_directory=object_directory,
+                object_format=object_format,
             )
 
     previous = _try_resolve_commit(context.root, "HEAD^")
     if previous is not None:
         range_spec = "HEAD^..HEAD"
         diff_revision = f"{previous}..{head}"
-        rename_sources, rename_destinations = _revision_rename_candidate_paths(
+        (
+            rename_sources,
+            rename_destinations,
+            rename_source_blobs,
+            rename_destination_blobs,
+        ) = _revision_rename_candidate_paths(
             context.root, "two_dot", diff_revision, exclusions
         )
         return ReviewScope(
@@ -717,9 +992,18 @@ def resolve_scope(
             excluded_paths=exclusions,
             rename_source_paths=rename_sources,
             rename_destination_paths=rename_destinations,
+            rename_source_blobs=rename_source_blobs,
+            rename_destination_blobs=rename_destination_blobs,
+            object_directory=object_directory,
+            object_format=object_format,
         )
 
-    rename_sources, rename_destinations = _revision_rename_candidate_paths(
+    (
+        rename_sources,
+        rename_destinations,
+        rename_source_blobs,
+        rename_destination_blobs,
+    ) = _revision_rename_candidate_paths(
         context.root, "single_commit", head, exclusions
     )
     return ReviewScope(
@@ -740,6 +1024,10 @@ def resolve_scope(
         excluded_paths=exclusions,
         rename_source_paths=rename_sources,
         rename_destination_paths=rename_destinations,
+        rename_source_blobs=rename_source_blobs,
+        rename_destination_blobs=rename_destination_blobs,
+        object_directory=object_directory,
+        object_format=object_format,
     )
 
 
@@ -778,11 +1066,91 @@ def build_diff(
         )
         if unstaged_result.returncode != 0:
             raise _command_error(unstaged_result)
+        untracked_paths = tuple(
+            path for path in diff_paths if path in scope.untracked_paths
+        )
+        untracked_diff = b""
+        if untracked_paths:
+            with tempfile.TemporaryDirectory(
+                prefix="agent-review-index-"
+            ) as temp_dir:
+                index_file = Path(temp_dir) / "index"
+                isolated_git_dir = Path(temp_dir) / "git"
+                temporary_objects = isolated_git_dir / "objects"
+                (isolated_git_dir / "refs" / "heads").mkdir(parents=True)
+                temporary_objects.mkdir()
+                (isolated_git_dir / "HEAD").write_text(
+                    "ref: refs/heads/agent-review\n", encoding="ascii"
+                )
+                (isolated_git_dir / "config").write_text(
+                    "[core]\n"
+                    f"\trepositoryformatversion = "
+                    f"{1 if scope.object_format == 'sha256' else 0}\n"
+                    "\tbare = false\n"
+                    + (
+                        "[extensions]\n\tobjectFormat = sha256\n"
+                        if scope.object_format == "sha256"
+                        else ""
+                    ),
+                    encoding="ascii",
+                )
+                if scope.object_directory is None:
+                    raise GitCommandError(
+                        "repository object directory is unavailable"
+                    )
+                isolated_repository = (
+                    f"--git-dir={isolated_git_dir}",
+                    f"--work-tree={scope.root}",
+                )
+                object_options = {
+                    "object_directory": temporary_objects,
+                    "alternate_object_directory": scope.object_directory,
+                }
+                read_tree_result = _isolated_git(
+                    scope.root,
+                    *isolated_repository,
+                    "read-tree",
+                    scope.snapshot_revision,
+                    index_file=index_file,
+                    **object_options,
+                )
+                if read_tree_result.returncode != 0:
+                    raise _command_error(read_tree_result)
+                intent_result = _isolated_git(
+                    scope.root,
+                    *isolated_repository,
+                    "add",
+                    "-N",
+                    "--",
+                    *_git_pathspecs(untracked_paths, ()),
+                    index_file=index_file,
+                    **object_options,
+                )
+                if intent_result.returncode != 0:
+                    raise _command_error(intent_result)
+                untracked_result = _isolated_git(
+                    scope.root,
+                    *isolated_repository,
+                    "diff",
+                    "--binary",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--",
+                    *_git_pathspecs(untracked_paths, scope.excluded_paths),
+                    index_file=index_file,
+                    **object_options,
+                )
+                if untracked_result.returncode != 0:
+                    raise _command_error(untracked_result)
+                untracked_diff = untracked_result.stdout
         return (
             b"=== AgentReview staged changes (HEAD -> index) ===\n"
             + staged_result.stdout
             + b"=== AgentReview unstaged changes (index -> working tree) ===\n"
             + unstaged_result.stdout
+            + b"=== AgentReview new untracked files ===\n"
+            + untracked_diff
         )
     if scope.kind == "single_commit":
         result = _isolated_git(

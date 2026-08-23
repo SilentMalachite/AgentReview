@@ -1,6 +1,8 @@
 import unittest
 from typing import get_type_hints
 
+import agent_review.models as models
+
 from agent_review.models import (
     Finding,
     FindingRecord,
@@ -47,6 +49,20 @@ def make_finding() -> Finding:
 
 
 class DomainModelContractTests(unittest.TestCase):
+    def test_finding_10_coverage_report_is_frozen_and_keeps_drop_reasons(self) -> None:
+        self.assertTrue(hasattr(models, "DroppedPath"))
+        self.assertTrue(hasattr(models, "CoverageReport"))
+        dropped = models.DroppedPath("production.env", "sensitive")
+        coverage = models.CoverageReport(
+            requested_paths=("src/app.py", "production.env"),
+            reviewed_paths=("src/app.py",),
+            dropped=(dropped,),
+        )
+
+        self.assertEqual(coverage.dropped, (dropped,))
+        with self.assertRaises((AttributeError, TypeError)):
+            coverage.reviewed_paths = ()
+
     def test_finding_nullable_fields_have_exact_types_and_defaults(self) -> None:
         type_hints = get_type_hints(Finding)
 
@@ -93,13 +109,19 @@ class DomainModelContractTests(unittest.TestCase):
         type_hints = get_type_hints(ReviewRun)
         self.assertEqual(type_hints["schema_version"], int)
         self.assertEqual(type_hints["context"], tuple[str, ...])
+        self.assertEqual(type_hints["coverage"], models.CoverageReport)
         run = ReviewRun(
-            schema_version=1,
+            schema_version=2,
             run_id="run-001",
             mode=ReviewMode.QUICK,
             reviewer="claude-code",
             review_range="working-tree",
             context=("SPEC.md",),
+            coverage=models.CoverageReport(
+                requested_paths=("agent_review/cli.py",),
+                reviewed_paths=("agent_review/cli.py",),
+                dropped=(),
+            ),
             findings=[],
         )
 
@@ -112,24 +134,39 @@ class DomainModelContractTests(unittest.TestCase):
 class ReviewRunSerializationTests(unittest.TestCase):
     def test_to_dict_preserves_none_and_validation_defaults(self) -> None:
         run = ReviewRun(
-            schema_version=1,
+            schema_version=2,
             run_id="run-001",
             mode=ReviewMode.QUICK,
             reviewer="claude-code",
             review_range="working-tree",
             context=("SPEC.md",),
+            coverage=models.CoverageReport(
+                requested_paths=("agent_review/cli.py", "production.env"),
+                reviewed_paths=("agent_review/cli.py",),
+                dropped=(models.DroppedPath("production.env", "sensitive"),),
+            ),
             findings=[FindingRecord(finding=make_finding())],
         )
 
         self.assertEqual(
             run.to_dict(),
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "run_id": "run-001",
                 "mode": "quick",
                 "reviewer": "claude-code",
                 "review_range": "working-tree",
                 "context": ("SPEC.md",),
+                "coverage": {
+                    "requested_paths": (
+                        "agent_review/cli.py",
+                        "production.env",
+                    ),
+                    "reviewed_paths": ("agent_review/cli.py",),
+                    "dropped": (
+                        {"path": "production.env", "reason": "sensitive"},
+                    ),
+                },
                 "findings": [
                     {
                         "finding": {

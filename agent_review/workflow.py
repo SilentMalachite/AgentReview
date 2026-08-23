@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -13,9 +13,10 @@ from .git_context import (
     ReviewScope,
     build_diff,
     inspect_repository,
+    isolated_git_session,
     resolve_scope,
 )
-from .models import FindingRecord, ReviewerOutput, ReviewMode, ReviewRun
+from .models import CoverageReport, FindingRecord, ReviewerOutput, ReviewMode, ReviewRun
 from .prompt import build_brief, build_reviewer_prompt
 from .reviewer import Reviewer, discover_claude_code
 from .snapshot import (
@@ -34,11 +35,35 @@ DEFAULT_REVIEW_TIMEOUT = 120.0
 class WorkingTreeChangedError(RuntimeError):
     """The source repository changed while an external review was running."""
 
-    def __init__(self, changed_count: int) -> None:
-        self.changed_count = changed_count
+    def __init__(self, changed_components: Sequence[str]) -> None:
+        self.changed_components = tuple(changed_components)
+        self.changed_count = len(self.changed_components)
         super().__init__(
-            f"working tree changed during review ({changed_count} components)"
+            "working tree changed during review "
+            f"({', '.join(self.changed_components)})"
         )
+
+
+class EmptyReviewScopeError(RuntimeError):
+    """No requested change can be presented to the reviewer safely."""
+
+    def __init__(self, coverage: CoverageReport) -> None:
+        self.coverage = coverage
+        if not coverage.requested_paths:
+            message = "review scope is empty: the range contains no reviewable changes"
+        else:
+            counts: dict[str, int] = {}
+            for item in coverage.dropped:
+                counts[item.reason] = counts.get(item.reason, 0) + 1
+            summary = ", ".join(
+                f"{reason}={count}" for reason, count in sorted(counts.items())
+            )
+            message = (
+                "review scope is empty: all "
+                f"{len(coverage.requested_paths)} changed paths were withheld"
+                f" ({summary})"
+            )
+        super().__init__(message)
 
 
 class SnapshotCleanupError(SnapshotError):
@@ -139,6 +164,7 @@ def create_review_run(
     output: ReviewerOutput,
     *,
     context_paths: Sequence[str],
+    coverage: CoverageReport,
 ) -> ReviewRun:
     """Convert reviewer output into the primary-agent verification artifact."""
 
@@ -149,6 +175,7 @@ def create_review_run(
         reviewer=reviewer_name,
         review_range=scope.label,
         context=tuple(context_paths),
+        coverage=coverage,
         findings=[FindingRecord(finding=finding) for finding in output.findings],
     )
 
@@ -201,14 +228,17 @@ def _verify_working_scope_endpoints(
         fresh_scope.kind != "working_tree"
         or fresh_scope.rename_source_paths != scope.rename_source_paths
         or fresh_scope.rename_destination_paths != scope.rename_destination_paths
+        or fresh_scope.rename_source_blobs != scope.rename_source_blobs
+        or fresh_scope.rename_destination_blobs != scope.rename_destination_blobs
     ):
         raise WorkingScopeVerificationError() from None
 
 
-def run_review(
+def _run_review_in_session(
     request: ReviewRequest,
     reviewer: Reviewer | None = None,
     store: ArtifactStore | None = None,
+    notify: Callable[[str], None] | None = None,
 ) -> ArtifactPaths:
     """Run one read-only review and persist output only after invariants hold."""
 
@@ -239,6 +269,7 @@ def run_review(
     before = fingerprint_worktree(context.root)
     output: ReviewerOutput | None = None
     reviewer_context_paths: tuple[str, ...] = ()
+    coverage: CoverageReport | None = None
     operation_error: BaseException | None = None
     cleanup_error: SnapshotCleanupError | None = None
     cleanup_control: BaseException | None = None
@@ -252,13 +283,15 @@ def run_review(
     try:
         snapshot = _enter_snapshot_safely(snapshot_manager)
         entered = True
+        coverage = snapshot.coverage
+        if not coverage.reviewed_paths:
+            raise EmptyReviewScopeError(coverage)
         reviewer_context_paths = snapshot.reviewer_context_paths
         brief = build_brief(
             request,
             scope,
-            changed_paths=included.diff_paths,
+            coverage=coverage,
             context_paths=reviewer_context_paths,
-            skipped_sensitive_count=snapshot.skipped_sensitive_count,
         )
         snapshot.write_review_inputs(brief=brief, diff=diff)
         snapshot.lock_read_only()
@@ -320,11 +353,18 @@ def run_review(
             raise control_error from control_cause
         raise control_error
     if comparison.changed:
-        raise WorkingTreeChangedError(comparison.changed_count) from primary_error
+        raise WorkingTreeChangedError(comparison.changed_components) from primary_error
+    if comparison.ignored_changed and notify is not None:
+        notify(
+            "gitignored files changed during the review; they are outside the "
+            "review scope and did not invalidate the run"
+        )
     if primary_error is not None:
         raise primary_error
     if output is None:  # Defensive invariant; review either returns or raises.
         raise RuntimeError("reviewer returned no output")
+    if coverage is None:
+        raise RuntimeError("reviewer state is incomplete")
 
     run = create_review_run(
         request,
@@ -332,5 +372,20 @@ def run_review(
         selected_reviewer.name,
         output,
         context_paths=reviewer_context_paths,
+        coverage=coverage,
     )
     return selected_store.create(run)
+
+
+def run_review(
+    request: ReviewRequest,
+    reviewer: Reviewer | None = None,
+    store: ArtifactStore | None = None,
+    notify: Callable[[str], None] | None = None,
+) -> ArtifactPaths:
+    """Run one review while reusing its isolated Git hook configuration."""
+
+    with isolated_git_session():
+        return _run_review_in_session(
+            request, reviewer=reviewer, store=store, notify=notify
+        )

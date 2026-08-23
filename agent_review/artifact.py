@@ -19,6 +19,8 @@ except ImportError:  # pragma: no cover - v0.1 is exercised on POSIX.
     fcntl = None  # type: ignore[assignment]
 
 from .models import (
+    CoverageReport,
+    DroppedPath,
     Finding,
     FindingRecord,
     ReviewMode,
@@ -30,7 +32,11 @@ from .models import (
 from .path_validation import is_canonical_finding_path
 
 
-ARTIFACT_SCHEMA_VERSION = 1
+ARTIFACT_SCHEMA_VERSION = 2
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1, ARTIFACT_SCHEMA_VERSION})
+UNRECORDED_COVERAGE = CoverageReport(
+    requested_paths=(), reviewed_paths=(), dropped=()
+)
 ARTIFACT_TYPE = "agent-review"
 _VALID_STATUSES = frozenset({"OPEN", "COMPLETE"})
 _VALID_VALIDATION_RESULTS = frozenset({"PENDING", "PASS", "FAIL"})
@@ -44,6 +50,17 @@ _VALID_CATEGORIES = frozenset(
         "edge-case",
         "testing",
         "maintainability",
+    }
+)
+_VALID_DROP_REASONS = frozenset(
+    {
+        "sensitive",
+        "rename-taint",
+        "gitignored",
+        "execution-config",
+        "project-instruction",
+        "unsupported",
+        "excluded",
     }
 )
 _CREATE_RETRIES = 16
@@ -254,7 +271,45 @@ def render_markdown(state: ArtifactState) -> str:
             if run.context
             else "(none)"
         ),
+        "",
+        "## Coverage",
     ]
+    if run.coverage == UNRECORDED_COVERAGE:
+        lines.append("Coverage was not recorded for this run.")
+    else:
+        lines.extend(
+            (
+                "Requested paths: "
+                + (
+                    ", ".join(
+                        _safe_inline(item)
+                        for item in run.coverage.requested_paths
+                    )
+                    if run.coverage.requested_paths
+                    else "(none)"
+                ),
+                "Reviewed paths: "
+                + (
+                    ", ".join(
+                        _safe_inline(item)
+                        for item in run.coverage.reviewed_paths
+                    )
+                    if run.coverage.reviewed_paths
+                    else "(none)"
+                ),
+            )
+        )
+        if run.coverage.dropped:
+            lines.extend(
+                "Dropped path: "
+                + _safe_inline(item.path)
+                + " ("
+                + _safe_inline(item.reason)
+                + ")"
+                for item in run.coverage.dropped
+            )
+        else:
+            lines.append("Dropped paths: (none)")
 
     for record in run.findings:
         finding = record.finding
@@ -425,6 +480,22 @@ def _relative_path(value: object, name: str) -> str:
     return path
 
 
+def _repository_path(value: object, name: str) -> str:
+    """Validate a repository-relative path produced by scope resolution.
+
+    Unlike :func:`_finding_path` this accepts every POSIX-legal filename Git can
+    report (backslashes, drive-like prefixes) and only rejects absolute paths and
+    traversal.
+    """
+
+    path = _non_blank_string(value, name)
+    if path.startswith("/") or any(
+        component in {"", ".", ".."} for component in path.split("/")
+    ):
+        raise ArtifactFormatError(f"{name} must be a repository-relative path")
+    return path
+
+
 def _finding_path(value: object, name: str) -> str:
     path = _non_blank_string(value, name)
     if not is_canonical_finding_path(path):
@@ -526,23 +597,83 @@ def _parse_finding_record(value: object, index: int) -> FindingRecord:
     )
 
 
+def _parse_coverage(value: object) -> CoverageReport:
+    coverage = _expect_object(value, "run.coverage")
+    _expect_exact_keys(
+        coverage,
+        frozenset({"requested_paths", "reviewed_paths", "dropped"}),
+        "run.coverage",
+    )
+
+    def parse_paths(field: str) -> tuple[str, ...]:
+        raw_paths = coverage[field]
+        if not isinstance(raw_paths, list):
+            raise ArtifactFormatError(f"run.coverage.{field} must be an array")
+        paths = tuple(
+            _repository_path(item, f"run.coverage.{field}[{index}]")
+            for index, item in enumerate(raw_paths)
+        )
+        if len(paths) != len(set(paths)):
+            raise ArtifactFormatError(f"run.coverage.{field} contains duplicates")
+        return paths
+
+    requested_paths = parse_paths("requested_paths")
+    reviewed_paths = parse_paths("reviewed_paths")
+    raw_dropped = coverage["dropped"]
+    if not isinstance(raw_dropped, list):
+        raise ArtifactFormatError("run.coverage.dropped must be an array")
+    dropped: list[DroppedPath] = []
+    for index, raw_item in enumerate(raw_dropped):
+        name = f"run.coverage.dropped[{index}]"
+        item = _expect_object(raw_item, name)
+        _expect_exact_keys(item, frozenset({"path", "reason"}), name)
+        reason = _non_blank_string(item["reason"], f"{name}.reason")
+        if reason not in _VALID_DROP_REASONS:
+            raise ArtifactFormatError(f"{name}.reason is invalid")
+        dropped.append(
+            DroppedPath(
+                path=_repository_path(item["path"], f"{name}.path"),
+                reason=reason,
+            )
+        )
+
+    dropped_paths = tuple(item.path for item in dropped)
+    requested = set(requested_paths)
+    reviewed = set(reviewed_paths)
+    dropped_set = set(dropped_paths)
+    recorded = bool(requested_paths or reviewed_paths or dropped_paths)
+    if (
+        (recorded and (not requested_paths or not reviewed_paths))
+        or len(dropped_paths) != len(dropped_set)
+        or reviewed & dropped_set
+        or reviewed | dropped_set != requested
+    ):
+        raise ArtifactFormatError("run.coverage does not partition requested paths")
+    return CoverageReport(requested_paths, reviewed_paths, tuple(dropped))
+
+
+_RUN_KEYS_WITHOUT_COVERAGE = frozenset(
+    {
+        "schema_version",
+        "run_id",
+        "mode",
+        "reviewer",
+        "review_range",
+        "context",
+        "findings",
+        "validation_commands",
+        "validation_result",
+    }
+)
+_RUN_KEYS_BY_SCHEMA_VERSION = {
+    1: _RUN_KEYS_WITHOUT_COVERAGE,
+    2: _RUN_KEYS_WITHOUT_COVERAGE | {"coverage"},
+}
 def _parse_run(value: object, schema_version: int) -> ReviewRun:
     run = _expect_object(value, "run")
     _expect_exact_keys(
         run,
-        frozenset(
-            {
-                "schema_version",
-                "run_id",
-                "mode",
-                "reviewer",
-                "review_range",
-                "context",
-                "findings",
-                "validation_commands",
-                "validation_result",
-            }
-        ),
+        _RUN_KEYS_BY_SCHEMA_VERSION[schema_version],
         "run",
     )
     if type(run["schema_version"]) is not int or run["schema_version"] != schema_version:
@@ -585,13 +716,19 @@ def _parse_run(value: object, schema_version: int) -> ReviewRun:
         raise ArtifactFormatError("pending validation cannot contain commands")
     if result in {"PASS", "FAIL"} and not commands:
         raise ArtifactFormatError("completed validation requires commands")
+    coverage = (
+        _parse_coverage(run["coverage"])
+        if "coverage" in run
+        else UNRECORDED_COVERAGE
+    )
     return ReviewRun(
-        schema_version=schema_version,
+        schema_version=ARTIFACT_SCHEMA_VERSION,
         run_id=_non_blank_string(run["run_id"], "run.run_id"),
         mode=mode,
         reviewer=_non_blank_string(run["reviewer"], "run.reviewer"),
         review_range=_non_blank_string(run["review_range"], "run.review_range"),
         context=context,
+        coverage=coverage,
         findings=findings,
         validation_commands=commands,
         validation_result=result,
@@ -616,7 +753,10 @@ def _state_from_payload(value: object) -> ArtifactState:
     if payload["artifact_type"] != ARTIFACT_TYPE:
         raise ArtifactFormatError("artifact type is unsupported")
     schema_version = payload["schema_version"]
-    if type(schema_version) is not int or schema_version != ARTIFACT_SCHEMA_VERSION:
+    if (
+        type(schema_version) is not int
+        or schema_version not in _SUPPORTED_SCHEMA_VERSIONS
+    ):
         raise ArtifactFormatError("artifact schema version is unsupported")
     generation = payload["generation"]
     if type(generation) is not int or generation < 1:

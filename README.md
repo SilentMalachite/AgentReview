@@ -4,6 +4,7 @@ AgentReview は、Codex の変更をローカルの Claude Code に読み取り�
 
 ## 前提
 
+- POSIX 環境（macOS / Linux）。snapshot は `O_NOFOLLOW`、`O_DIRECTORY`、`os.supports_dir_fd` を必須とするため、Windows では materialize 前に fail closed します
 - Python 3.11 以上
 - 外部 Python パッケージへの依存なし（標準ライブラリのみ）
 - Git
@@ -77,9 +78,11 @@ Claude Code は、選択した revision を基礎に対象変更と許可され�
 - `--append-system-prompt` で独立した読み取り専用 reviewer として動作し、snapshot 内の未信頼な指示に従わないよう固定
 - `--output-format json` と `--json-schema` による structured output
 
-さらに `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` と `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` を設定します。
+さらに `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` と `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` を設定します。子プロセスへ渡す環境は allowlist に限定します。基本セットは `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`TERM`、`TZ`、`LANG`、`LC_*`、プロキシ設定（`HTTP_PROXY`／`HTTPS_PROXY`／`NO_PROXY` と小文字版）、TLS 信頼ストア（`NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`、`SSL_CERT_DIR`）、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` です。加えて Claude Code が Bedrock／Vertex 経由で認証できるよう `CLAUDE_CODE_USE_BEDROCK`、`AWS_*`（認証情報・リージョン・プロファイル系）、`CLAUDE_CODE_USE_VERTEX`、`ANTHROPIC_VERTEX_PROJECT_ID`、`CLOUD_ML_REGION`、`GOOGLE_APPLICATION_CREDENTIALS` を転送します。`CLAUDE_CONFIG_DIR` と `XDG_CONFIG_HOME` は意図的に転送せず、reviewer が利用者の設定ディレクトリから汚染された設定を読み込まないようにします。
 
-`.env`、秘密鍵の一般的な名前・拡張子、credentials/secrets 名、`.ssh`、`.aws`、`.gnupg` など、既知の秘密 path は snapshot と review diff から除外します。明示 context が秘密 path に一致する場合は拒否します。これは内容ベースの万能な秘密検出ではないため、独自名の機密ファイルを review scope や context に含めないでください。
+`ANTHROPIC_BASE_URL` が設定されている場合は、意図しない endpoint 差し替えを防ぐため起動を拒否します。正当な社内 gateway などを使う場合に限り、`AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT=1` を設定して明示的に承認してください。
+
+`.env`、`.env.local`、`production.env`、`staging.env.local`、秘密鍵の一般的な名前・拡張子、credentials/secrets 名、`.ssh`、`.aws`、`.gnupg` など、既知の秘密 path は snapshot と review diff から除外します。明示 context が秘密 path に一致する場合は拒否します。これは内容ベースの万能な秘密検出ではないため、独自名の機密ファイルを review scope や context に含めないでください。
 
 symlink は snapshot で追跡も追従もしません。review scope または context 内に symlink がある場合は、安全のため明示エラーで停止します。
 
@@ -89,7 +92,7 @@ symlink は snapshot で追跡も追従もしません。review scope または 
 
 ## 成果物、検証、確定
 
-既定では対象リポジトリの `.agent-review/reviews/` に、同じ basename の JSON と Markdown を作成します。成功時の標準出力は、`json_path`、`markdown_path`、`run_id`、`generation`、`status` を含む JSON です。
+既定では対象リポジトリの `.agent-review/reviews/` に、同じ basename の JSON と Markdown を作成します。成功時の標準出力は、`json_path`、`markdown_path`、`run_id`、`generation`、`status` を含む JSON です。成果物の `coverage` には requested paths、実際に reviewer へ渡した reviewed paths、除外した path と理由が記録されます。安全フィルタ後に reviewed paths が空なら reviewer 起動前に停止し、成功成果物は作りません。
 
 JSON が唯一の正本です。Markdown は同じ generation の人間向け派生物で、JSON の初期 generation は `1`、各 `verify` と `finalize` で増加します。Markdown が欠落または JSON と不一致なら、次に JSON を読み込む `verify` または `finalize` が正本から再 render します。
 
@@ -124,10 +127,10 @@ validation が失敗または未完了なら `--validation-result FAIL` を記�
 | ---: | --- | --- |
 | `0` | 成功 | 標準出力の絶対 `json_path` を次の処理に使います。 |
 | `2` | CLI 引数エラー | 対象 subcommand の `--help` で必須引数と値を確認します。 |
-| `3` | Git repository、range、path、Git preflight のエラー | 対象が Git worktree であること、revision が存在すること、path が対象内にあることを確認します。 |
+| `3` | Git repository、range、path、Git preflight、空 review scope のエラー | 対象が Git worktree であること、revision と path を確認します。未解決 merge conflict は解消してください。全 path が除外された場合は、表示された除外理由を確認して review range/path を選び直します。 |
 | `4` | Claude Code の検出、認証、capability、起動、timeout、interrupt、platform のエラー | `claude --version`、`claude --help`、`claude auth status --json` と実行環境を確認します。process が終了した失敗では、安全な診断フィールド `exit_code`、`stdout_bytes`、`stderr_bytes`、`stdout_subtype`、`api_error_status` を取得できたものだけ表示します。必須 safety capability は迂回しません。 |
 | `5` | reviewer の structured output が不正 | 元ツリーが不変であることを保ったまま、Claude Code の structured output capability を確認して再実行します。 |
-| `6` | snapshot、fingerprint、artifact path/durability などの safety invariant 違反。通常の safety invariant エラーでは `reason` に `SnapshotError`、`SensitiveContextError`、`InvalidContextPathError`、`UnsupportedScopedFileError`、`SnapshotCleanupError`、`SnapshotPreparationError`、`PostReviewFingerprintError`、`WorkingScopeVerificationError`、`WorkingTreeChangedError`、`ArtifactSafetyError` のいずれかを表示します。厳密に `WorkingTreeChangedError` であり、`type(changed_count) is int` かつ 0 以上 `sys.maxsize` 以下の場合だけ `changed_count` も表示します。 | symlink、元ツリー変化、安全な出力先、必要 platform capability を確認し、原因を除くまで停止します。 |
+| `6` | snapshot、fingerprint、artifact path/durability などの safety invariant 違反。通常の safety invariant エラーでは `reason` に `SnapshotError`、`SensitiveContextError`、`InvalidContextPathError`、`UnsupportedScopedFileError`、`SnapshotCleanupError`、`SnapshotPreparationError`、`PostReviewFingerprintError`、`WorkingScopeVerificationError`、`WorkingTreeChangedError`、`ArtifactSafetyError` のいずれかを表示します。`WorkingTreeChangedError` では、安全に確認できた場合だけ `changed=status,unstaged` のように変化した構成要素を表示します。 | symlink、元ツリー変化、安全な出力先、必要 platform capability を確認し、原因を除くまで停止します。 |
 | `7` | artifact、verification、Markdown 同期 gate のエラー。通常の artifact gate エラーでは `reason` に `ArtifactError`、`ArtifactExistsError`、`ArtifactFormatError`、`ArtifactConflictError`、`ArtifactCompleteError`、`UnknownFindingError`、`AlreadyVerifiedError`、`VerificationIncompleteError`、`InvalidVerdictError`、`InvalidActionError`、`PendingVerificationError`、`InvalidValidationError` のいずれかを表示します。 | finding ID、未検証状態、`INVALID` の `NO_CHANGE`、JSON/Markdown pair を確認します。 |
 | `8` | validation が `FAIL` | 失敗は JSON に記録済みです。原因を修正し、必須 validation を完了するまで完了扱いにしません。 |
 

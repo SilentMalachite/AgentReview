@@ -39,6 +39,19 @@ class ReviewerOutput:
     findings: tuple[Finding, ...]
 
 
+@dataclass(frozen=True)
+class DroppedPath:
+    path: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CoverageReport:
+    requested_paths: tuple[str, ...]
+    reviewed_paths: tuple[str, ...]
+    dropped: tuple[DroppedPath, ...]
+
+
 @dataclass
 class Verification:
     verdict: Verdict | None = None
@@ -61,6 +74,7 @@ class ReviewRun:
     reviewer: str
     review_range: str
     context: tuple[str, ...]
+    coverage: CoverageReport
     findings: list[FindingRecord]
     validation_commands: list[str] = field(default_factory=list)
     validation_result: str = "PENDING"

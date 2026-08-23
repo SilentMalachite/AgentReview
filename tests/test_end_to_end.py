@@ -133,7 +133,11 @@ def install_fake_bin(parent: Path, *, with_claude: bool = True) -> Path:
         "import time\n"
         "\n"
         "args = sys.argv[1:]\n"
-        "behavior = os.environ.get('FAKE_CLAUDE_BEHAVIOR', 'finding')\n"
+        "control = json.loads(\n"
+        "    (Path(os.environ['TMPDIR']) / 'agent-review-fake-control.json')\n"
+        "    .read_text(encoding='utf-8')\n"
+        ")\n"
+        "behavior = control['behavior']\n"
         "if args == ['--version']:\n"
         "    print('2.4.1-fake')\n"
         "elif args == ['--help']:\n"
@@ -160,7 +164,7 @@ def install_fake_bin(parent: Path, *, with_claude: bool = True) -> Path:
         "        'files': files,\n"
         "        'prompt': prompt,\n"
         "    }\n"
-        "    Path(os.environ['FAKE_CLAUDE_CAPTURE']).write_text(\n"
+        "    Path(control['capture']).write_text(\n"
         "        json.dumps(capture, sort_keys=True), encoding='utf-8'\n"
         "    )\n"
         "    if behavior == 'timeout':\n"
@@ -188,12 +192,15 @@ def repository_state(repo: Path, paths: tuple[str, ...] = ()) -> dict[str, objec
 
 
 def cli_environment(bin_dir: Path, capture: Path, behavior: str = "finding") -> dict[str, str]:
+    (capture.parent / "agent-review-fake-control.json").write_text(
+        json.dumps({"behavior": behavior, "capture": str(capture)}),
+        encoding="utf-8",
+    )
     environment = os.environ.copy()
     environment.update(
         {
-            "FAKE_CLAUDE_BEHAVIOR": behavior,
-            "FAKE_CLAUDE_CAPTURE": str(capture),
             "PATH": str(bin_dir),
+            "TMPDIR": str(capture.parent),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
     )
@@ -560,7 +567,8 @@ class AgentReviewEndToEndTests(unittest.TestCase):
             self.assertNotIn("local.key", capture["prompt"])
             self.assertNotIn("TRACKED_SECRET_MARKER", capture_text)
             self.assertNotIn("UNTRACKED_SECRET_MARKER", capture_text)
-            self.assertIn("Skipped sensitive paths", capture["prompt"])
+            self.assertIn("Dropped paths by reason", capture["prompt"])
+            self.assertIn("sensitive: 1", capture["prompt"])
 
     def test_invalid_finding_rejects_non_no_change_without_mutating_artifact_or_source(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

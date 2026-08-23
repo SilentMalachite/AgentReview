@@ -202,6 +202,36 @@ class RepositoryInspectionTests(unittest.TestCase):
         self.assertEqual(context.status.staged_paths, ("renamed.txt", "tracked.txt"))
         self.assertEqual(context.status.unstaged_paths, ("renamed.txt",))
 
+    def test_finding_07_unresolved_merge_conflicts_stop_with_specific_error(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            initial_branch = fixture_git(
+                repo, "rev-parse", "--abbrev-ref", "HEAD"
+            ).stdout.strip().decode("ascii")
+            fixture_git(repo, "checkout", "-q", "-b", "conflicting")
+            (repo / "tracked.txt").write_text("branch\n", encoding="utf-8")
+            fixture_git(repo, "add", "tracked.txt")
+            fixture_git(repo, "commit", "-q", "-m", "branch edit")
+            fixture_git(repo, "checkout", "-q", initial_branch)
+            (repo / "tracked.txt").write_text("main\n", encoding="utf-8")
+            fixture_git(repo, "add", "tracked.txt")
+            fixture_git(repo, "commit", "-q", "-m", "main edit")
+            with self.assertRaises(subprocess.CalledProcessError):
+                fixture_git(repo, "merge", "conflicting")
+
+            with self.assertRaises(
+                module.UnresolvedMergeConflictError
+            ) as caught:
+                module.inspect_repository(repo)
+
+        self.assertEqual(caught.exception.path_count, 1)
+        self.assertEqual(
+            str(caught.exception),
+            "repository has unresolved merge conflicts (1 paths); "
+            "resolve them before review",
+        )
+
 
 class ReviewScopeTests(unittest.TestCase):
     def test_resolve_scope_is_the_only_public_scope_resolver(self) -> None:
@@ -239,6 +269,45 @@ class ReviewScopeTests(unittest.TestCase):
             ("staged.txt", "tracked.txt", "untracked.txt"),
         )
         self.assertEqual(scope.paths, ())
+
+    def test_finding_11_revision_path_is_checked_in_snapshot_tree(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            base = fixture_git(repo, "rev-parse", "HEAD").stdout.strip().decode()
+            legacy = repo / "legacy"
+            legacy.mkdir()
+            (legacy / "code.py").write_text("target\n", encoding="utf-8")
+            fixture_git(repo, "add", "legacy/code.py")
+            fixture_git(repo, "commit", "-q", "-m", "target with legacy")
+            target = fixture_git(repo, "rev-parse", "HEAD").stdout.strip().decode()
+            fixture_git(repo, "rm", "-q", "legacy/code.py")
+            fixture_git(repo, "commit", "-q", "-m", "remove legacy")
+            self.assertFalse(legacy.exists())
+
+            scope = module.resolve_scope(
+                module.inspect_repository(repo),
+                explicit_range=f"{base}..{target}",
+                paths=("legacy",),
+            )
+
+        self.assertEqual(scope.snapshot_revision, target)
+        self.assertEqual(scope.paths, ("legacy",))
+        self.assertEqual(scope.changed_paths, ("legacy/code.py",))
+
+    def test_finding_11_revision_root_path_matches_snapshot_tree(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+
+            scope = module.resolve_scope(
+                module.inspect_repository(repo),
+                explicit_range="HEAD",
+                paths=(".",),
+            )
+
+        self.assertEqual(scope.paths, (".",))
+        self.assertIn("tracked.txt", scope.changed_paths)
 
     def test_unstaged_rename_records_both_add_delete_candidates(self) -> None:
         module = importlib.import_module("agent_review.git_context")
@@ -311,7 +380,7 @@ class ReviewScopeTests(unittest.TestCase):
 
         self.assertNotIn(private_output.decode(), str(raised.exception))
 
-    def test_malformed_unmerged_or_unknown_raw_data_fails_closed_without_path(
+    def test_malformed_or_unknown_raw_data_fails_closed_without_path(
         self,
     ) -> None:
         module = importlib.import_module("agent_review.git_context")
@@ -331,14 +400,30 @@ class ReviewScopeTests(unittest.TestCase):
                     + private_path
                     + b"\0"
                 )
-                for status in (b"U", b"X", b"B", b"R100")
+                for status in (b"X", b"B", b"R100")
             },
         }
         for label, raw in raw_cases.items():
             with self.subTest(label=label):
                 with self.assertRaises(module.GitCommandError) as raised:
-                    module._raw_rename_endpoints(raw)
+                    module._raw_blob_endpoints(raw)
                 self.assertNotIn(private_path.decode(), str(raised.exception))
+
+    def test_finding_07_raw_unmerged_status_is_accepted_for_preflight(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        raw = (
+            b":100644 100644 "
+            + b"a" * 40
+            + b" "
+            + b"b" * 40
+            + b" U\0conflicted.py\0"
+        )
+
+        sources, destinations = module._raw_blob_endpoints(raw)
+
+        self.assertEqual(sources, ())
+        self.assertEqual(destinations, (("conflicted.py", "b" * 40),))
+        self.assertFalse(hasattr(module, "_raw_rename_endpoints"))
 
     def test_clean_ahead_of_upstream_uses_three_dot_range(self) -> None:
         module = importlib.import_module("agent_review.git_context")
@@ -739,7 +824,104 @@ class ReviewScopeTests(unittest.TestCase):
         self.assertEqual(scope.changed_paths, ("scoped-link",))
 
 
+class ObjectStorageProbeTests(unittest.TestCase):
+    def test_revision_scope_skips_the_object_storage_probe(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / "tracked.txt").write_text("second\n", encoding="utf-8")
+            fixture_git(repo, "commit", "-q", "-am", "second")
+            context = module.inspect_repository(repo)
+
+            calls: list[tuple[str, ...]] = []
+            original = module._isolated_git
+
+            def recording(root, *args, **kwargs):
+                calls.append(args)
+                return original(root, *args, **kwargs)
+
+            with mock.patch.object(module, "_isolated_git", recording):
+                module.resolve_scope(context, explicit_range="HEAD~1..HEAD")
+
+        self.assertFalse(
+            [args for args in calls if "--show-object-format" in args],
+            "revision scope probed object storage it never uses",
+        )
+
+    def test_working_tree_scope_still_resolves_object_storage(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / "untracked.txt").write_text("new\n", encoding="utf-8")
+
+            scope = module.resolve_scope(module.inspect_repository(repo))
+
+        self.assertIsNotNone(scope.object_directory)
+        self.assertEqual(scope.object_format, "sha1")
+
+
 class BuildDiffTests(unittest.TestCase):
+    def test_untracked_diff_supports_path_with_pathspec_magic_prefix(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ":colon.txt").write_text(
+                "pathspec magic prefix\n", encoding="utf-8"
+            )
+            scope = module.resolve_scope(module.inspect_repository(repo))
+
+            diff = module.build_diff(scope, scope.changed_paths)
+
+        self.assertIn(b"pathspec magic prefix", diff)
+
+    def test_finding_04_untracked_diff_supports_colon_object_path(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            parent = Path(temp_dir) / "parent:with-colon"
+            parent.mkdir()
+            repo = initialize_repository(parent)
+            (repo / "untracked.txt").write_text(
+                "colon repository\n", encoding="utf-8"
+            )
+            scope = module.resolve_scope(module.inspect_repository(repo))
+
+            diff = module.build_diff(scope, scope.changed_paths)
+
+        self.assertIn(b"colon repository", diff)
+
+    def test_finding_04_untracked_diff_supports_sha256_repository(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir) / "repo"
+            initialized = subprocess.run(
+                ["git", "init", "-q", "--object-format=sha256", repo],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if initialized.returncode != 0:
+                self.skipTest("Git does not support SHA-256 repositories")
+            fixture_git(repo, "config", "--local", "user.name", "AgentReview Tests")
+            fixture_git(
+                repo,
+                "config",
+                "--local",
+                "user.email",
+                "agent-review@example.invalid",
+            )
+            (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+            fixture_git(repo, "add", "tracked.txt")
+            fixture_git(repo, "commit", "-q", "-m", "sha256 base")
+            (repo / "untracked.txt").write_text(
+                "sha256 repository\n", encoding="utf-8"
+            )
+            scope = module.resolve_scope(module.inspect_repository(repo))
+
+            diff = module.build_diff(scope, scope.changed_paths)
+
+        self.assertIn(b"sha256 repository", diff)
+
     def test_working_tree_rename_lists_old_and_new_paths_as_delete_and_add(self) -> None:
         module = importlib.import_module("agent_review.git_context")
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -929,7 +1111,8 @@ class BuildDiffTests(unittest.TestCase):
             b"=== AgentReview staged changes (HEAD -> index) ===\n"
             b"staged diff\n"
             b"=== AgentReview unstaged changes (index -> working tree) ===\n"
-            b"unstaged diff\n",
+            b"unstaged diff\n"
+            b"=== AgentReview new untracked files ===\n",
         )
         self.assertEqual(
             isolated_git.call_args_list,
@@ -1050,7 +1233,7 @@ class BuildDiffTests(unittest.TestCase):
                     with self.assertRaises(module.InvalidReviewPath):
                         module.build_diff(scope, (included_path,))
 
-    def test_working_tree_diff_is_binary_and_omits_untracked_and_outputs(self) -> None:
+    def test_finding_04_working_tree_diff_includes_untracked_without_mutating_git_state(self) -> None:
         module = importlib.import_module("agent_review.git_context")
         self.assertTrue(hasattr(module, "build_diff"), "build_diff is not implemented")
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1067,17 +1250,61 @@ class BuildDiffTests(unittest.TestCase):
             (repo / ".agent-review" / "result.md").write_text(
                 "OUTPUT MUST NOT APPEAR\n", encoding="utf-8"
             )
-            (repo / "untracked.txt").write_text(
-                "UNTRACKED SECRET MUST NOT APPEAR\n", encoding="utf-8"
+            (repo / "untracked.dat").write_bytes(
+                b"\x00UNTRACKED REVIEW CONTENT\n" * 16
             )
             scope = module.resolve_scope(module.inspect_repository(repo))
+            status_before = fixture_git(
+                repo, "status", "--porcelain=v2", "-z", "--untracked-files=all"
+            ).stdout
+            index_before = (repo / ".git" / "index").read_bytes()
+            objects_before = tuple(
+                sorted(
+                    (
+                        path.relative_to(repo / ".git" / "objects").as_posix(),
+                        path.read_bytes(),
+                    )
+                    for path in (repo / ".git" / "objects").rglob("*")
+                    if path.is_file()
+                )
+            )
 
-            diff = module.build_diff(scope, scope.changed_paths)
+            with mock.patch.object(
+                module, "_isolated_git", wraps=module._isolated_git
+            ) as isolated_git:
+                diff = module.build_diff(scope, scope.changed_paths)
+            index_after = (repo / ".git" / "index").read_bytes()
+            status_after = fixture_git(
+                repo, "status", "--porcelain=v2", "-z", "--untracked-files=all"
+            ).stdout
+            objects_after = tuple(
+                sorted(
+                    (
+                        path.relative_to(repo / ".git" / "objects").as_posix(),
+                        path.read_bytes(),
+                    )
+                    for path in (repo / ".git" / "objects").rglob("*")
+                    if path.is_file()
+                )
+            )
 
         self.assertIn(b"reviewed change", diff)
         self.assertIn(b"GIT binary patch", diff)
+        self.assertIn(b"=== AgentReview new untracked files ===\n", diff)
+        self.assertIn(b"diff --git a/untracked.dat b/untracked.dat", diff)
         self.assertNotIn(b"OUTPUT MUST NOT APPEAR", diff)
-        self.assertNotIn(b"UNTRACKED SECRET MUST NOT APPEAR", diff)
+        self.assertEqual(index_after, index_before)
+        self.assertEqual(status_after, status_before)
+        self.assertEqual(objects_after, objects_before)
+        temporary_index_calls = [
+            call
+            for call in isolated_git.call_args_list
+            if any(
+                isinstance(argument, str) and argument.startswith("--git-dir=")
+                for argument in call.args
+            )
+        ]
+        self.assertEqual(len(temporary_index_calls), 3)
 
     def test_two_and_three_dot_diffs_use_non_head_target(self) -> None:
         module = importlib.import_module("agent_review.git_context")
@@ -1146,6 +1373,34 @@ class BuildDiffTests(unittest.TestCase):
 
 
 class GitIsolationIntegrationTests(unittest.TestCase):
+    def test_finding_12_isolated_git_session_reuses_one_hooks_directory(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        from agent_review import snapshot
+
+        created: list[str] = []
+        original_temporary_directory = tempfile.TemporaryDirectory
+
+        def tracked_temporary_directory(*args, **kwargs):
+            prefix = kwargs.get("prefix", args[0] if args else None)
+            if prefix == "agent-review-hooks-":
+                created.append(prefix)
+            return original_temporary_directory(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            with mock.patch.object(
+                module.tempfile,
+                "TemporaryDirectory",
+                side_effect=tracked_temporary_directory,
+            ):
+                with module.isolated_git_session():
+                    first = module._isolated_git(repo, "status", "--porcelain")
+                    second = snapshot._git_result(repo, "diff", "--quiet")
+
+        self.assertEqual(first.returncode, 0)
+        self.assertEqual(second.returncode, 0)
+        self.assertEqual(created, ["agent-review-hooks-"])
+
     def test_repository_git_config_cannot_execute_commands_or_mutate_state(self) -> None:
         module = importlib.import_module("agent_review.git_context")
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1216,6 +1471,44 @@ class GitIsolationIntegrationTests(unittest.TestCase):
             ):
                 with self.subTest(marker=marker.name):
                     self.assertFalse(marker.exists(), f"unsafe command ran: {marker}")
+
+    def test_finding_04_untracked_diff_does_not_run_clean_filter(self) -> None:
+        module = importlib.import_module("agent_review.git_context")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            parent = Path(temp_dir)
+            repo = initialize_repository(parent)
+            marker = parent / "clean-filter-ran"
+            filter_script = parent / "clean-filter.sh"
+            filter_script.write_text(
+                "#!/bin/sh\n"
+                f": > {shlex.quote(str(marker))}\n"
+                "cat\n",
+                encoding="utf-8",
+            )
+            filter_script.chmod(0o755)
+            (repo / ".gitattributes").write_text(
+                "*.txt filter=untrusted\n", encoding="utf-8"
+            )
+            fixture_git(repo, "add", ".gitattributes")
+            fixture_git(repo, "commit", "-q", "-m", "filter attributes")
+            fixture_git(
+                repo,
+                "config",
+                "--local",
+                "filter.untrusted.clean",
+                str(filter_script),
+            )
+            (repo / "untracked.txt").write_text(
+                "review content\n", encoding="utf-8"
+            )
+            scope = module.resolve_scope(module.inspect_repository(repo))
+            marker.unlink(missing_ok=True)
+
+            diff = module.build_diff(scope, scope.changed_paths)
+            clean_filter_ran = marker.exists()
+
+        self.assertFalse(clean_filter_ran)
+        self.assertIn(b"diff --git a/untracked.txt b/untracked.txt", diff)
 
 
 if __name__ == "__main__":
