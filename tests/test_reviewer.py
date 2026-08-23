@@ -31,6 +31,7 @@ from agent_review.reviewer import (
 
 
 REQUIRED_FLAGS = (
+    "--print",
     "--safe-mode",
     "--disable-slash-commands",
     "--setting-sources",
@@ -41,6 +42,8 @@ REQUIRED_FLAGS = (
     "--tools",
     "--disallowedTools",
     "--permission-mode",
+    "--append-system-prompt",
+    "--output-format",
     "--no-chrome",
     "--no-session-persistence",
 )

@@ -26,6 +26,7 @@ STATIC_REVIEWER_GUARD = (
 )
 
 _REQUIRED_CAPABILITIES = (
+    "--print",
     "--safe-mode",
     "--disable-slash-commands",
     "--setting-sources",
@@ -36,6 +37,8 @@ _REQUIRED_CAPABILITIES = (
     "--tools",
     "--disallowedTools",
     "--permission-mode",
+    "--append-system-prompt",
+    "--output-format",
     "--no-chrome",
     "--no-session-persistence",
 )

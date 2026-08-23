@@ -226,8 +226,8 @@ def filter_sensitive_review_paths(
         filtered: list[str] = []
         for raw_path in paths:
             path = PurePosixPath(raw_path).as_posix()
-            reason = _classify_excluded_path(
-                path, scope.excluded_paths, rename_taint
+            reason = _scope_exclusion_reason(
+                scope, path, scope.excluded_paths, rename_taint
             )
             if reason == "project-instruction" and allow_instructions:
                 reason = None
@@ -994,6 +994,23 @@ def _classify_excluded_path(
     return None
 
 
+def _scope_exclusion_reason(
+    scope: ReviewScope,
+    relative: str,
+    excluded_roots: Sequence[str],
+    sensitive_rename_taint: frozenset[str] = frozenset(),
+) -> str | None:
+    normalized = relative.rstrip("/")
+    if any(
+        normalized == path.rstrip("/")
+        for path in scope.untracked_directory_paths
+    ):
+        return "unsupported"
+    return _classify_excluded_path(
+        relative, excluded_roots, sensitive_rename_taint
+    )
+
+
 def _tree_entries(scope: ReviewScope) -> tuple[tuple[str, str, str, str], ...]:
     result = _git_read(
         scope.root,
@@ -1195,8 +1212,8 @@ def _reject_unsupported_diff_layers(
 ) -> None:
     diff_paths: list[str] = []
     for relative in scope.changed_paths:
-        category = _classify_excluded_path(
-            relative, excluded_roots, sensitive_rename_taint
+        category = _scope_exclusion_reason(
+            scope, relative, excluded_roots, sensitive_rename_taint
         )
         if category is not None:
             skipped[category].add(relative)
@@ -1363,12 +1380,13 @@ def materialize_snapshot(
                     if path
                 }
                 for relative in scope.changed_paths:
-                    category = _classify_excluded_path(
-                        relative, roots, sensitive_rename_taint
+                    category = _scope_exclusion_reason(
+                        scope, relative, roots, sensitive_rename_taint
                     )
                     if category is not None:
                         skipped[category].add(relative)
-                        _remove_file(root, relative)
+                        if not relative.endswith("/"):
+                            _remove_file(root, relative)
                         continue
                     if (
                         relative not in base_paths
@@ -1426,6 +1444,9 @@ def materialize_snapshot(
 def _coverage_report(
     scope: ReviewScope, skipped: dict[str, set[str]]
 ) -> CoverageReport:
+    def coverage_path(path: str) -> str:
+        return path[:-1] if path.endswith("/") else path
+
     dropped_by_path: dict[str, str] = {}
     requested = tuple(scope.changed_paths)
     requested_set = set(requested)
@@ -1433,10 +1454,14 @@ def _coverage_report(
         for path in paths & requested_set:
             dropped_by_path.setdefault(path, reason)
     return CoverageReport(
-        requested_paths=requested,
-        reviewed_paths=tuple(path for path in requested if path not in dropped_by_path),
+        requested_paths=tuple(coverage_path(path) for path in requested),
+        reviewed_paths=tuple(
+            coverage_path(path)
+            for path in requested
+            if path not in dropped_by_path
+        ),
         dropped=tuple(
-            DroppedPath(path, dropped_by_path[path])
+            DroppedPath(coverage_path(path), dropped_by_path[path])
             for path in requested
             if path in dropped_by_path
         ),

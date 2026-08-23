@@ -574,6 +574,49 @@ class SnapshotMaterializationTests(unittest.TestCase):
                     tuple(item.path for item in materialized.coverage.dropped),
                 )
 
+    def test_untracked_nested_repository_is_dropped_without_blocking_safe_changes(
+        self,
+    ) -> None:
+        from agent_review import git_context, snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / "tracked.txt").write_text("changed\n", encoding="utf-8")
+            nested_repo = repo / "nested-repo"
+            nested_repo.mkdir()
+            fixture_git(nested_repo, "init", "-q")
+            nested_payload = nested_repo / "payload.txt"
+            nested_payload.write_text("must not be traversed\n", encoding="utf-8")
+
+            scope = git_context.resolve_scope(git_context.inspect_repository(repo))
+            filtered = snapshot.filter_sensitive_review_paths(scope, ())
+
+            self.assertEqual(filtered.diff_paths, ("tracked.txt",))
+            self.assertEqual(
+                tuple((item.path, item.reason) for item in filtered.dropped),
+                (("nested-repo", "unsupported"),),
+            )
+            review_diff = git_context.build_diff(scope, filtered.diff_paths)
+            self.assertNotIn(b"must not be traversed", review_diff)
+            with snapshot.materialize_snapshot(repo, scope) as materialized:
+                self.assertEqual(
+                    (materialized.root / "tracked.txt").read_text(encoding="utf-8"),
+                    "changed\n",
+                )
+                self.assertFalse((materialized.root / "nested-repo").exists())
+                self.assertEqual(
+                    materialized.coverage.requested_paths,
+                    ("nested-repo", "tracked.txt"),
+                )
+                self.assertEqual(materialized.coverage.reviewed_paths, ("tracked.txt",))
+                self.assertEqual(
+                    tuple(
+                        (item.path, item.reason)
+                        for item in materialized.coverage.dropped
+                    ),
+                    (("nested-repo", "unsupported"),),
+                )
+
     def test_staged_sensitive_to_public_rename_never_reaches_diff_or_snapshot(
         self,
     ) -> None:

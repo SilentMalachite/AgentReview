@@ -13,7 +13,8 @@ AgentReview の主要な変更を記録します。
 ### Added
 
 - AgentReview v0.1 の初期実装。Codex → Claude Code → Codex verification のレビュー
-  ワークフロー、`agent-review` CLI（`review` / `verify` / `finalize`）、および
+  ワークフロー、`agent-review` CLI（`quick` / `milestone` / `deep` / `verify` /
+  `finalize`）、および
   `snapshot` / `git_context` / `reviewer` / `artifact` / `workflow` の各モジュール。
   あわせて SPEC、README、SKILL を追加 (`e0a0e87`)
 - レビュースコープの `CoverageReport`。除外判断を単一の源に集約し、review brief、

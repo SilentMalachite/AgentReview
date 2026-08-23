@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import os
 from pathlib import Path, PurePosixPath
+import stat
 import subprocess
 import tempfile
 from typing import Iterator
@@ -112,6 +113,7 @@ class ReviewScope:
         default=(), repr=False
     )
     untracked_paths: tuple[str, ...] = field(default=(), repr=False)
+    untracked_directory_paths: tuple[str, ...] = field(default=(), repr=False)
     object_directory: Path | None = field(default=None, repr=False)
     object_format: str = field(default="sha1", repr=False)
 
@@ -778,6 +780,22 @@ def _filter_paths(
     )
 
 
+def _untracked_directory_paths(
+    root: Path, untracked_paths: Sequence[str]
+) -> tuple[str, ...]:
+    markers: list[str] = []
+    for relative in untracked_paths:
+        try:
+            mode = (root / relative).lstat().st_mode
+        except OSError:
+            raise GitCommandError(
+                "untracked path could not be inspected safely"
+            ) from None
+        if stat.S_ISDIR(mode):
+            markers.append(relative)
+    return tuple(markers)
+
+
 def _normalize_diff_paths(
     scope: ReviewScope,
     included_paths: Sequence[str | Path],
@@ -898,6 +916,9 @@ def resolve_scope(
             rename_destination_blobs,
         ) = _working_tree_rename_candidate_paths(context, exclusions)
         object_directory, object_format = _resolve_object_storage(context.root)
+        untracked_paths = _filter_paths(
+            context.status.untracked_paths, normalized_paths, exclusions
+        )
         return ReviewScope(
             root=context.root,
             kind="working_tree",
@@ -912,8 +933,9 @@ def resolve_scope(
             rename_destination_paths=rename_destinations,
             rename_source_blobs=rename_source_blobs,
             rename_destination_blobs=rename_destination_blobs,
-            untracked_paths=_filter_paths(
-                context.status.untracked_paths, normalized_paths, exclusions
+            untracked_paths=untracked_paths,
+            untracked_directory_paths=_untracked_directory_paths(
+                context.root, untracked_paths
             ),
             object_directory=object_directory,
             object_format=object_format,

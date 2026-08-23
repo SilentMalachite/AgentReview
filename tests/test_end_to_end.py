@@ -100,9 +100,10 @@ def install_fake_bin(parent: Path, *, with_claude: bool = True) -> Path:
         return bin_dir
 
     required_flags = (
-        "--safe-mode --disable-slash-commands --setting-sources --settings "
+        "--print --safe-mode --disable-slash-commands --setting-sources --settings "
         "--strict-mcp-config --mcp-config --json-schema --tools "
-        "--disallowedTools --permission-mode --no-chrome "
+        "--disallowedTools --permission-mode --append-system-prompt "
+        "--output-format --no-chrome "
         "--no-session-persistence"
     )
     envelope = json.dumps(

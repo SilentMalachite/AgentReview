@@ -124,9 +124,10 @@ def initialize_rename_toctou_repository(parent: Path) -> Path:
 def write_fake_claude(root: Path) -> Path:
     executable = root / "claude"
     required_flags = (
-        "--safe-mode --disable-slash-commands --setting-sources --settings "
+        "--print --safe-mode --disable-slash-commands --setting-sources --settings "
         "--strict-mcp-config --mcp-config --json-schema --tools "
-        "--disallowedTools --permission-mode --no-chrome "
+        "--disallowedTools --permission-mode --append-system-prompt "
+        "--output-format --no-chrome "
         "--no-session-persistence"
     )
     finding = {
