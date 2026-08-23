@@ -65,3 +65,9 @@ AgentReview の主要な変更を記録します。
   いたが、実装本体の `agent_review/` が抜けていた。`scripts/agent-review` は
   `parents[1]` を `sys.path` へ入れて `agent_review.cli` を import するため、記載どおりに
   配置すると `ModuleNotFoundError` で起動しなかった (`490bff5`)
+- snapshot: untracked（gitignore していない）入れ子 Git リポジトリが 1 つあるだけで
+  `fingerprint_worktree` が `SnapshotError` で失敗し、そのリポジトリを一切レビューできな
+  かった問題を修正。`a4e6e07` は ignored 側だけを直しており、同じ根本原因が untracked 経路
+  に残っていた。vendored clone、作業用 clone、未登録 submodule が該当する。directory marker
+  の扱いを両経路で一本化し、渡し忘れの余地があった内部フラグを削除したうえで、marker が
+  ディレクトリの存在のみを記録し内容は記録しない意味論を docstring に明記した (`3d8530d`)
