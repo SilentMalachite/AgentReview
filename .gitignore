@@ -3,3 +3,4 @@ __pycache__/
 *.py[cod]
 .agent-review/
 .agent-review-*-fixture/
+.serena/
