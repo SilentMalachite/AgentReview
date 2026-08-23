@@ -1,0 +1,102 @@
+name: バグ報告（日本語）
+description: AgentReview の誤った挙動を報告します。
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        バグ報告にお時間をいただきありがとうございます。
+
+        **セキュリティ脆弱性をここで報告しないでください。** 代わりに
+        [SECURITY.ja.md](https://github.com/SilentMalachite/AgentReview/blob/main/SECURITY.ja.md)
+        を読んでください。
+
+        このリポジトリの issue は公開されます。投稿前に、絶対パス、リポジトリの内容、
+        トークン、その他の機密情報を秘匿処理してください。
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: 報告の前に
+      options:
+        - label: クローズ済みを含め、既存の issue を検索しました。
+          required: true
+        - label: 該当する挙動について README の該当節と exit code の表を読みました。
+          required: true
+        - label: これはセキュリティ脆弱性の報告ではありません。
+          required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: 何が問題か
+      description: 問題の簡潔な説明。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 再現手順
+      description: 実行した正確なコマンドを順に記載してください。個人を特定できるパスは秘匿処理してください。
+      placeholder: |
+        1. export AGENT_REVIEW_SKILL_DIR=...
+        2. "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick --repo ... --range ... --path ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した挙動
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 実際の挙動
+      description: exit code と、表示された reason があれば含めてください。
+    validations:
+      required: true
+  - type: dropdown
+    id: depth
+    attributes:
+      label: レビューの深さ
+      description: 該当する場合の subcommand。
+      options:
+        - 該当しない
+        - quick
+        - milestone
+        - deep
+        - verify
+        - finalize
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 環境
+      description: |
+        OS、Python のバージョン（`python3 --version`）、AgentReview のリビジョン
+        （`git -C <skill dir> rev-parse --short HEAD`）、Claude Code CLI のバージョン
+        （`claude --version`）。
+      placeholder: |
+        OS: macOS 15.3
+        Python: 3.11.9
+        AgentReview: 90fb58f
+        Claude Code CLI: 2.0.0
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: 秘匿処理済みの出力
+      description: 関係する stdout と stderr から機密情報を取り除いたもの。
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: 秘匿処理
+      options:
+        - label: 上記のすべてから、秘密情報、認証情報、トークン、機微なセキュリティ詳細を取り除きました。
+          required: true

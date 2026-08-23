@@ -1,81 +1,117 @@
 # Changelog
 
-AgentReview の主要な変更を記録します。
+**English** | [日本語](CHANGELOG.ja.md)
 
-形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従い、バージョニングは
-[Semantic Versioning](https://semver.org/lang/ja/) に従います。
+This file records the notable changes to AgentReview.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning
+follows [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Apache License 2.0 (`LICENSE`), with `LICENSE.ja.md` as a non-authoritative Japanese guide to
+  the official English text
+- The public community documents `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, and
+  `SUPPORT.md`, each with a Japanese translation. The code of conduct is adapted from Contributor
+  Covenant 3.0, and the security policy states plainly that no private vulnerability-reporting
+  channel is configured yet
+- GitHub issue forms for bug reports and feature requests in English and Japanese, a
+  `config.yml` that disables blank issues and links to the support and security documents, and
+  English and Japanese pull request templates
+- `tests/test_github_docs.py`, a standard-library-only contract test for the documentation:
+  required files exist, the language-switch links pair up, local Markdown links resolve, no
+  authoring placeholder survives, `LICENSE` matches the SHA-256 of the official Apache 2.0 text,
+  and every issue-form field has a unique explicit id
+
+### Changed
+
+- English is now the authoritative language for the public documentation. `README.md` and
+  `CHANGELOG.md` are English, and the previous Japanese files moved to `README.ja.md` and
+  `CHANGELOG.ja.md`. Every document links to its counterpart, and each Japanese file states that
+  the English version controls
 
 ## [0.1.0] - 2026-08-24
 
 ### Added
 
-- AgentReview v0.1 の初期実装。Codex → Claude Code → Codex verification のレビュー
-  ワークフロー、`agent-review` CLI（`quick` / `milestone` / `deep` / `verify` /
-  `finalize`）、および
-  `snapshot` / `git_context` / `reviewer` / `artifact` / `workflow` の各モジュール。
-  あわせて SPEC、README、SKILL を追加 (`e0a0e87`)
-- レビュースコープの `CoverageReport`。除外判断を単一の源に集約し、review brief、
-  fail-closed 判定、成果物 JSON の 3 箇所へ供給する (`ca3dd2d`)
-- artifact schema v2。coverage を成果物へ恒久記録する (`ca3dd2d`)
-- gitignore 済みファイルの変更を独立コンポーネントとして fingerprint し、レビューを
-  中断させずに非致命的な診断として CLI へ通知する (`ca3dd2d`)
+- The initial implementation of AgentReview v0.1: the Codex → Claude Code → Codex verification
+  review workflow, the `agent-review` CLI (`quick` / `milestone` / `deep` / `verify` /
+  `finalize`), and the `snapshot` / `git_context` / `reviewer` / `artifact` / `workflow`
+  modules, together with SPEC, README, and SKILL (`e0a0e87`)
+- `CoverageReport` for the review scope. It concentrates the exclusion decisions in a single
+  source and feeds them to three places: the review brief, the fail-closed check, and the
+  artifact JSON (`ca3dd2d`)
+- Artifact schema v2, which records coverage permanently in the artifact (`ca3dd2d`)
+- Fingerprinting of changes to gitignored files as an independent component, reported to the CLI
+  as a non-fatal diagnostic instead of interrupting the review (`ca3dd2d`)
 - `CHANGELOG.md` (`261aadc`)
-- directory marker が fingerprint の digest に寄与することの回帰テスト。marker の出現・消失が
-  `ignored_changed` を立てること、同名の空ファイルと marker が区別されることを検証する。
-  `fingerprint_worktree` は `git status --untracked-files=all` も hash するため、untracked 経路
-  では marker の有無が status 側で検知されてしまう。`git status` が報告しない ignored 経路を
-  使うことで marker レコードだけを分離した (`6200e98`)
+- A regression test for directory markers contributing to the fingerprint digest. It verifies
+  that a marker appearing or disappearing raises `ignored_changed`, and that a marker is
+  distinguished from an empty file of the same name. Because `fingerprint_worktree` also hashes
+  `git status --untracked-files=all`, the presence of a marker is detected on the status side in
+  the untracked path. Using the ignored path, which `git status` does not report, isolates the
+  marker record alone (`6200e98`)
 
 ### Changed
 
-- レビュー対象が除外規則で全損した実行は、reviewer を起動する前に停止する (`ca3dd2d`)
-- `discover_claude_code()` を fingerprint / snapshot より前へ移動し、reviewer 不在時の
-  無駄なスナップショット作成と誤検知を避ける (`ca3dd2d`)
-- rename taint の blob 読み取りを呼び出し内でメモ化。object storage probe と index
-  listing を working-tree scope 限定にし、不要な git 起動を削減 (`ca3dd2d`)
-- `_raw_blob_oid` をモジュールスコープへ巻き上げ、デッドコード
-  `_raw_rename_endpoints` を削除 (`ca3dd2d`)
-- README に POSIX 専用要件と環境 allowlist の実態を反映 (`ca3dd2d`)
-- `.serena/` を追跡対象から除外。Serena MCP のツールローカルなメタデータであり、
-  リポジトリで共有する性質のものではない (`63456ae`)
-- README に「これは何をするものか」「何が出てくるか」「何をしないか」を追加。冒頭の
-  一文だけでは、解決する課題、処理の流れ、出力される成果物が読み取れなかった
-  (`0fd7232`)
-- README の「Skill として配置する」を「インストール」へ差し替え、入手（`git clone`）、
-  symlink とコピーによる配置、動作確認、更新、削除の手順を追加 (`490bff5`)
-- `WorktreeFingerprint` の `untracked_file_count` / `ignored_file_count` を
-  `untracked_record_count` / `ignored_record_count` へ改名。これは files ではなく
-  `git ls-files --others` の records の数であり、入れ子 Git リポジトリは含有ファイル数に
-  よらず directory marker 1 件として数えられる。両フィールドは `__repr__` 以外に消費者が
-  なく診断専用で、安全判定には使わない旨を docstring に明記した (`6200e98`)
+- A run whose review scope is entirely lost to the exclusion rules now stops before the reviewer
+  is launched (`ca3dd2d`)
+- `discover_claude_code()` moved ahead of fingerprinting and snapshotting, avoiding a wasted
+  snapshot and a false detection when the reviewer is absent (`ca3dd2d`)
+- Blob reads for rename taint are memoized within a call. The object-storage probe and index
+  listing are limited to the working-tree scope, reducing unnecessary Git invocations (`ca3dd2d`)
+- `_raw_blob_oid` hoisted to module scope, and the dead code `_raw_rename_endpoints` removed
+  (`ca3dd2d`)
+- The README now reflects the POSIX-only requirement and the actual environment allowlist
+  (`ca3dd2d`)
+- `.serena/` removed from version control. It is tool-local metadata for the Serena MCP and is
+  not the kind of thing shared through the repository (`63456ae`)
+- The README gained "What it does", "What you get", and "What it does not do". The opening
+  sentence alone did not convey the problem solved, the flow of the process, or the artifacts
+  produced (`0fd7232`)
+- The README's "Installing as a skill" was replaced with "Installation", adding the procedures
+  for obtaining it (`git clone`), placing it by symlink or copy, verifying it, updating it, and
+  removing it (`490bff5`)
+- `WorktreeFingerprint`'s `untracked_file_count` / `ignored_file_count` renamed to
+  `untracked_record_count` / `ignored_record_count`. These count the records of
+  `git ls-files --others` rather than files, and a nested Git repository counts as a single
+  directory marker regardless of how many files it contains. The docstring now states that both
+  fields have no consumer other than `__repr__`, are for diagnostics only, and are not used for
+  safety decisions (`6200e98`)
 
 ### Fixed
 
-- snapshot: ignored 対象が入れ子の Git リポジトリの場合、`git ls-files --others
-  --ignored` が末尾 `/` 付きの directory marker を返すため、fingerprint が
-  `SnapshotError`（unsafe path）で失敗していた問題。ignored fingerprint に限り
-  directory marker を許可し、内部を走査せず専用種別として hash する。untracked 側は
-  従来どおり directory marker を拒否し fail-closed を維持する (`a4e6e07`)
-- git_context: untracked パスを `:(top,literal)` pathspec で intent-add するようにし、
-  `:` で始まるファイル名が 1 つあるだけでレビューが abort する問題を修正 (`ca3dd2d`)
-- artifact: coverage のパス検証を `_repository_path` に分離し、`a\b.txt` のような
-  POSIX 正当ファイル名でレビュー完了後に成果物書き込みが失敗する問題を修正
+- snapshot: when an ignored target was a nested Git repository, `git ls-files --others
+  --ignored` returned a directory marker with a trailing `/`, and the fingerprint failed with
+  `SnapshotError` (unsafe path). Directory markers are now permitted for the ignored fingerprint
+  only, hashed as a dedicated kind without descending into them. The untracked side continues to
+  reject directory markers and stays fail-closed (`a4e6e07`)
+- git_context: untracked paths are now intent-added with a `:(top,literal)` pathspec, fixing a
+  review that aborted because of a single file name beginning with `:` (`ca3dd2d`)
+- artifact: coverage path validation split out into `_repository_path`, fixing a failure to write
+  the artifact after the review completed for POSIX-legal file names such as `a\b.txt`
   (`ca3dd2d`)
-- artifact: schema v1 の成果物を読み込み時に移行し、検証途中の成果物が恒久的に
-  `verify` / `finalize` 不能になる問題を修正 (`ca3dd2d`)
-- snapshot: `cat-file --batch` の blob 読み取りに watchdog を追加し、応答しない Git に
-  対する無限待機を防止 (`ca3dd2d`)
-- snapshot: 実際に削除したパスのみを dropped として報告し、スナップショットと
-  `review.diff` に残っているファイルを「除外済み」と偽らないようにした (`ca3dd2d`)
-- reviewer: 環境 allowlist に小文字プロキシ変数、TLS CA、Bedrock / Vertex 関連を追加し、
-  それらの構成で不透明な認証エラーになる問題を修正 (`ca3dd2d`)
-- README: skill の配置に必要なファイルを `SKILL.md`、`scripts/`、`references/` と記載して
-  いたが、実装本体の `agent_review/` が抜けていた。`scripts/agent-review` は
-  `parents[1]` を `sys.path` へ入れて `agent_review.cli` を import するため、記載どおりに
-  配置すると `ModuleNotFoundError` で起動しなかった (`490bff5`)
-- snapshot: untracked（gitignore していない）入れ子 Git リポジトリが 1 つあるだけで
-  `fingerprint_worktree` が `SnapshotError` で失敗し、そのリポジトリを一切レビューできな
-  かった問題を修正。`a4e6e07` は ignored 側だけを直しており、同じ根本原因が untracked 経路
-  に残っていた。vendored clone、作業用 clone、未登録 submodule が該当する。directory marker
-  の扱いを両経路で一本化し、渡し忘れの余地があった内部フラグを削除したうえで、marker が
-  ディレクトリの存在のみを記録し内容は記録しない意味論を docstring に明記した (`3d8530d`)
+- artifact: schema v1 artifacts are migrated on load, fixing partially verified artifacts being
+  permanently unable to `verify` or `finalize` (`ca3dd2d`)
+- snapshot: a watchdog was added to `cat-file --batch` blob reads, preventing an unbounded wait
+  on an unresponsive Git (`ca3dd2d`)
+- snapshot: only paths that were actually removed are reported as dropped, so files still present
+  in the snapshot and in `review.diff` are no longer misreported as excluded (`ca3dd2d`)
+- reviewer: lowercase proxy variables, the TLS CA, and Bedrock / Vertex variables were added to
+  the environment allowlist, fixing opaque authentication errors in those configurations
+  (`ca3dd2d`)
+- README: the files required to install the skill were listed as `SKILL.md`, `scripts/`, and
+  `references/`, omitting the implementation itself, `agent_review/`. Because
+  `scripts/agent-review` puts `parents[1]` on `sys.path` and imports `agent_review.cli`, an
+  installation following the documentation failed to start with `ModuleNotFoundError` (`490bff5`)
+- snapshot: a single untracked (not gitignored) nested Git repository caused
+  `fingerprint_worktree` to fail with `SnapshotError`, making that repository impossible to
+  review at all. `a4e6e07` had fixed only the ignored side, and the same root cause remained in
+  the untracked path. Vendored clones, scratch clones, and unregistered submodules are affected.
+  The handling of directory markers is now unified across both paths, an internal flag that could
+  be forgotten at a call site was removed, and the docstring states the semantics that a marker
+  records only the existence of a directory and not its contents (`3d8530d`)
+
+[0.1.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.1.0

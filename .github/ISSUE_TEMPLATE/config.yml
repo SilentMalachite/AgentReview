@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Support and troubleshooting / サポートと問題切り分け
+    url: https://github.com/SilentMalachite/AgentReview/blob/main/SUPPORT.md
+    about: Read this before opening an issue. 日本語版は SUPPORT.ja.md です。
+  - name: Security policy / セキュリティポリシー
+    url: https://github.com/SilentMalachite/AgentReview/blob/main/SECURITY.md
+    about: Do not report a vulnerability in a public issue. 脆弱性を公開 issue で報告しないでください。
+  - name: Contributing / コントリビューション
+    url: https://github.com/SilentMalachite/AgentReview/blob/main/CONTRIBUTING.md
+    about: How to send a change. 変更の送り方。

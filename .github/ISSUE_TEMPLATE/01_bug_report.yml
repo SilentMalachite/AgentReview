@@ -1,0 +1,102 @@
+name: Bug report (English)
+description: Report incorrect behavior in AgentReview.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Do not report a security vulnerability here.** Read
+        [SECURITY.md](https://github.com/SilentMalachite/AgentReview/blob/main/SECURITY.md)
+        instead.
+
+        Issues in this repository are public. Redact absolute paths, repository contents,
+        tokens, and any other confidential information before you post.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before reporting
+      options:
+        - label: I searched the existing issues, including closed ones.
+          required: true
+        - label: I read the README section for the behavior involved, including the exit-code table.
+          required: true
+        - label: This is not a security vulnerability report.
+          required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What is wrong
+      description: A concise description of the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands you ran, in order. Redact paths that identify you.
+      placeholder: |
+        1. export AGENT_REVIEW_SKILL_DIR=...
+        2. "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick --repo ... --range ... --path ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the exit code and the reported reason if there was one.
+    validations:
+      required: true
+  - type: dropdown
+    id: depth
+    attributes:
+      label: Review depth
+      description: The subcommand involved, if applicable.
+      options:
+        - Not applicable
+        - quick
+        - milestone
+        - deep
+        - verify
+        - finalize
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: |
+        Operating system, Python version (`python3 --version`), AgentReview revision
+        (`git -C <skill dir> rev-parse --short HEAD`), and Claude Code CLI version
+        (`claude --version`).
+      placeholder: |
+        OS: macOS 15.3
+        Python: 3.11.9
+        AgentReview: 90fb58f
+        Claude Code CLI: 2.0.0
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Redacted output
+      description: Relevant stdout and stderr, with confidential information removed.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Redaction
+      options:
+        - label: I removed secrets, credentials, tokens, and sensitive security details from everything above.
+          required: true

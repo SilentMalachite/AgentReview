@@ -1,0 +1,73 @@
+name: 機能リクエスト（日本語）
+description: AgentReview への機能や変更を提案します。
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        解決策より先に、問題を説明してください。具体的な状況から始まる提案のほうが、はるかに
+        評価しやすくなります。
+
+        **セキュリティ脆弱性をここで報告しないでください。** 代わりに
+        [SECURITY.ja.md](https://github.com/SilentMalachite/AgentReview/blob/main/SECURITY.ja.md)
+        を読んでください。
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: 提案の前に
+      options:
+        - label: クローズ済みを含め、既存の issue を検索しました。
+          required: true
+        - label: README の「v0.1 の制約」節を読みました。
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 問題またはユースケース
+      description: どのような状況にあり、現在の AgentReview では何が難しいのかを書いてください。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 望む結果
+      description: 変更後に何が成り立っていてほしいか。実装ではなく挙動を書いてください。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 検討した代替案
+      description: 何を試し、あるいは見送ったか。なぜ不十分だったか。
+    validations:
+      required: false
+  - type: dropdown
+    id: scope
+    attributes:
+      label: v0.1 の範囲との関係
+      description: README の「v0.1 の制約」を参照してください。
+      options:
+        - 文書化された v0.1 の範囲内
+        - v0.1 の範囲外であることが明確
+        - わからない
+    validations:
+      required: true
+  - type: dropdown
+    id: depth
+    attributes:
+      label: 関係するレビューの深さ
+      options:
+        - 該当しない
+        - quick
+        - milestone
+        - deep
+        - verify
+        - finalize
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 補足
+    validations:
+      required: false

@@ -1,0 +1,73 @@
+name: Feature request (English)
+description: Suggest a capability or change for AgentReview.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the problem before the solution. A request that starts from a concrete
+        situation is much easier to evaluate.
+
+        **Do not report a security vulnerability here.** Read
+        [SECURITY.md](https://github.com/SilentMalachite/AgentReview/blob/main/SECURITY.md)
+        instead.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before requesting
+      options:
+        - label: I searched the existing issues, including closed ones.
+          required: true
+        - label: I read the "v0.1 limitations" section of the README.
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What situation are you in, and what does AgentReview make difficult today?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Proposed outcome
+      description: What should be true after the change? Describe the behavior, not the implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What did you try or rule out, and why was it insufficient?
+    validations:
+      required: false
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Relationship to v0.1 scope
+      description: See "v0.1 limitations" in the README.
+      options:
+        - Within the documented v0.1 scope
+        - Explicitly outside v0.1 scope
+        - I am not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: depth
+    attributes:
+      label: Review depth involved
+      options:
+        - Not applicable
+        - quick
+        - milestone
+        - deep
+        - verify
+        - finalize
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+    validations:
+      required: false

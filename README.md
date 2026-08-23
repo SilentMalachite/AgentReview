@@ -1,152 +1,161 @@
 # AgentReview
 
-AgentReview は、Codex の変更をローカルの Claude Code に読み取り専用でレビューさせ、Codex が各 finding を独立検証するための skill です。
+**English** | [日本語](README.ja.md)
 
-## これは何をするものか
+AgentReview is a skill that has a local Claude Code review Codex's changes in a read-only
+snapshot, and then has Codex independently verify every finding.
 
-コーディングエージェントは自分の変更を自己レビューできますが、実装中に置いた前提をそのまま
-引き継いでしまいます。別モデルの視点を入れると、正しさの欠陥、仕様との齟齬、リグレッション、
-抜けたエッジケース、アーキテクチャ違反、セキュリティ問題、テスト不足が見つかります。
+## What it does
 
-一方で、外部 AI のレビューは誤検知と主観的な提案も生みます。そこで AgentReview は 2 段構えに
-します。**レビューを出すのは Claude Code、正しさを決めるのは Codex** です。
+A coding agent can review its own change, but it carries over the assumptions it made while
+implementing. A second model's perspective surfaces correctness defects, mismatches against the
+specification, regressions, missed edge cases, architecture violations, security problems, and
+missing tests.
 
-処理は 3 段階です。
+At the same time, an external AI review also produces false positives and subjective
+suggestions. AgentReview therefore separates the two roles: **Claude Code produces the review,
+Codex decides what is true.**
 
-1. **Codex がレビューを依頼する** — レビュー範囲（`--range` と `--path`）と深さ
-   （`quick` / `milestone` / `deep`）を決めて `scripts/agent-review` を実行します
-2. **Claude Code が読み取り専用でレビューする** — 元リポジトリではなく一時 snapshot に対し、
-   `Read` / `Glob` / `Grep` だけを許可した固定条件で起動し、severity と根拠を持つ finding を
-   structured output で返します
-3. **Codex が各 finding を独立検証する** — `verify` で finding ごとに `VALID` /
-   `PARTIALLY_VALID` / `INVALID` を記録し、確認できた最小範囲だけを修正します。全 finding の
-   検証と必須 validation が終わって初めて `finalize` できます
+The workflow has three stages.
 
-Claude Code の finding は助言であって証拠ではありません。severity や提案そのものを根拠に
-変更してはいけません。AgentReview は Claude Code を権威にするための道具ではなく、独立した
-視点を導入しつつ、最終的な技術判断をプロジェクトの仕様とテストに基づいて Codex に残すための
-道具です。
+1. **Codex requests the review** — it decides the review scope (`--range` and `--path`) and the
+   depth (`quick` / `milestone` / `deep`), then runs `scripts/agent-review`
+2. **Claude Code reviews read-only** — it runs against a temporary snapshot rather than the
+   original repository, under fixed conditions that allow only `Read` / `Glob` / `Grep`, and
+   returns findings with severity and evidence as structured output
+3. **Codex verifies each finding independently** — `verify` records `VALID` /
+   `PARTIALLY_VALID` / `INVALID` per finding, and only the smallest confirmed change is applied.
+   `finalize` becomes available only after every finding is verified and the required validation
+   has completed
 
-### 何が出てくるか
+A Claude Code finding is advice, not evidence. Never make a change on the strength of a severity
+label or a suggestion alone. AgentReview is not a tool for making Claude Code authoritative; it
+introduces an independent perspective while leaving the final technical judgement with Codex,
+based on the project's specification and tests.
 
-対象リポジトリの `.agent-review/reviews/` に、同じ basename の JSON と Markdown が作られます。
-JSON が唯一の正本で、finding、その検証記録、レビュー範囲の coverage（実際にレビューした path、
-除外した path とその理由）、validation の実行記録が残ります。Markdown は同じ内容の人間向け
-派生物です。
+### What you get
 
-### 何をしないか
+The target repository's `.agent-review/reviews/` receives a JSON file and a Markdown file with
+the same basename. The JSON is the single source of truth: it holds the findings, their
+verification records, the review-scope coverage (which paths were actually reviewed, which were
+excluded and why), and the validation execution record. The Markdown is a human-readable
+derivative of the same content.
 
-元リポジトリは変更しません。finding の自動採用も auto-fix も行いません。他 provider や複数
-model の consensus、GUI、web service もありません。詳細は「v0.1 の制約」を参照してください。
+### What it does not do
 
-## 前提
+It does not modify the original repository. It does not auto-accept findings and it does not
+auto-fix. There is no other provider, no multi-model consensus, no GUI, and no web service. See
+"v0.1 limitations" for details.
 
-- POSIX 環境（macOS / Linux）。snapshot は `O_NOFOLLOW`、`O_DIRECTORY`、`os.supports_dir_fd` を必須とするため、Windows では materialize 前に fail closed します
-- Python 3.11 以上
-- 外部 Python パッケージへの依存なし（標準ライブラリのみ）
+## Requirements
+
+- A POSIX environment (macOS / Linux). The snapshot requires `O_NOFOLLOW`, `O_DIRECTORY`, and
+  `os.supports_dir_fd`, so on Windows it fails closed before materializing anything
+- Python 3.11 or newer
+- No external Python package dependencies (standard library only)
 - Git
-- ローカルに配置され、`PATH` から実行できる Claude Code CLI
-- `claude auth status --json` が `loggedIn: true` を返す認証済み環境
+- A Claude Code CLI installed locally and runnable from `PATH`
+- An authenticated environment where `claude auth status --json` returns `loggedIn: true`
 
-## インストール
+## Installation
 
-AgentReview は Python 標準ライブラリだけで動作します。`pip install` は不要で、リポジトリ一式を
-skill ディレクトリへ置くだけです。事前に「前提」の各項目を満たしていることを確認してください。
+AgentReview runs on the Python standard library alone. No `pip install` is needed — you only
+place the repository into a skill directory. Confirm the items under "Requirements" first.
 
-### 1. 配置する
+### 1. Place it
 
-skill ディレクトリへ直接 clone するのが最も簡単です。
+Cloning directly into the skill directory is the simplest option.
 
 ```bash
-# 個人用: すべてのリポジトリから使う
+# Personal: use it from every repository
 mkdir -p "$HOME/.agents/skills"
 git clone https://github.com/SilentMalachite/AgentReview.git \
   "$HOME/.agents/skills/agent-review"
 
-# リポジトリ用: 特定のリポジトリでだけ使う
+# Per repository: use it only in one repository
 mkdir -p "$REPO_ROOT/.agents/skills"
 git clone https://github.com/SilentMalachite/AgentReview.git \
   "$REPO_ROOT/.agents/skills/agent-review"
 ```
 
-すでに手元へ clone してある場合は symlink でも動作します。ランチャーは
-`Path(__file__).resolve()` で実体を解決します。
+If you already have a local clone, a symlink also works. The launcher resolves its real location
+with `Path(__file__).resolve()`.
 
 ```bash
 ln -s /absolute/path/to/AgentReview "$HOME/.agents/skills/agent-review"
 ```
 
-clone や symlink ではなくファイルをコピーして配置する場合は、次の 4 つをすべて含めてください。
-`agent_review/` は実装本体です。これが欠けるとランチャーは
-`ModuleNotFoundError: No module named 'agent_review'` で起動しません。
+If you copy files instead of cloning or symlinking, include all four of the following.
+`agent_review/` is the implementation itself; without it the launcher fails to start with
+`ModuleNotFoundError: No module named 'agent_review'`.
 
-| 必要なもの | 内容 |
+| Required | Contents |
 | --- | --- |
-| `agent_review/` | 実装本体（Python パッケージ） |
-| `scripts/` | ランチャー `scripts/agent-review` |
-| `SKILL.md` | エージェントが読む skill 定義 |
-| `references/` | `SKILL.md` から参照する finding 検証手順 |
+| `agent_review/` | The implementation (Python package) |
+| `scripts/` | The `scripts/agent-review` launcher |
+| `SKILL.md` | The skill definition the agent reads |
+| `references/` | The finding-verification procedure referenced from `SKILL.md` |
 
-### 2. 動作を確認する
+### 2. Verify the installation
 
 ```bash
 "$HOME/.agents/skills/agent-review/scripts/agent-review" --help
 ```
 
-`usage: agent-review [-h] {quick,milestone,deep,verify,finalize} ...` が表示されれば配置は
-成功です。あわせて reviewer 側の前提も確認します。
+Placement succeeded if `usage: agent-review [-h] {quick,milestone,deep,verify,finalize} ...` is
+printed. Check the reviewer-side requirements as well.
 
 ```bash
 claude --version
 claude auth status --json
 ```
 
-### 3. Codex から利用する
+### 3. Use it from Codex
 
-Codex では `$agent-review` と指定します。skill が表示されない場合は Codex を再起動して
-ください。
+In Codex, refer to it as `$agent-review`. If the skill does not appear, restart Codex.
 
-### 更新する
+### Updating
 
 ```bash
 git -C "$HOME/.agents/skills/agent-review" pull
 ```
 
-コピーで配置した場合は、上表の 4 つを再度コピーし直してください。
+If you installed by copying, copy the four items in the table above again.
 
-### 削除する
+### Removing
 
 ```bash
 rm -rf "$HOME/.agents/skills/agent-review"
 ```
 
-対象リポジトリに作られた成果物 `.agent-review/` は skill の削除では消えません。不要なら
-個別に削除してください。
+The `.agent-review/` artifacts created in a target repository are not removed when the skill is
+removed. Delete them separately if you no longer need them.
 
-### 実行時のパス指定
+### Resolving paths at run time
 
-実行前に、skill とレビュー対象を別々の絶対パスとして解決します。ランチャーをレビュー対象
-リポジトリや現在の作業ディレクトリから組み立てず、対象側に同名の `scripts/agent-review` が
-あっても実行しないでください。
+Before running, resolve the skill and the review target as two separate absolute paths. Do not
+build the launcher path from the target repository or from the current working directory, and do
+not run a same-named `scripts/agent-review` that happens to exist in the target.
 
 ```bash
 export AGENT_REVIEW_SKILL_DIR="$HOME/.agents/skills/agent-review"
 export AGENT_REVIEW_TARGET_REPO="/absolute/path/to/target-repository"
 ```
 
-## レビューを実行する
+## Running a review
 
-`quick` は通常の差分、`milestone` は機能や実装フェーズ、`deep` はリリース候補など高保証が必要な範囲に使います。
+Use `quick` for a routine diff, `milestone` for a completed feature or implementation phase, and
+`deep` for scopes that need high assurance, such as a release candidate.
 
 ```bash
-# quick: 明示した range と path の日常的なレビュー
+# quick: an everyday review of an explicit range and paths
 "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick \
   --repo "${AGENT_REVIEW_TARGET_REPO}" \
   --range main..HEAD \
   --path src \
   --path tests
 
-# milestone: 仕様、計画、アーキテクチャを含むフェーズレビュー
+# milestone: a phase review including specification, plan, and architecture
 "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" milestone \
   --repo "${AGENT_REVIEW_TARGET_REPO}" \
   --range main..HEAD \
@@ -156,7 +165,7 @@ export AGENT_REVIEW_TARGET_REPO="/absolute/path/to/target-repository"
   --plan docs/implementation-plan.md \
   --context docs/architecture.md
 
-# deep: ADR を含む高保証レビュー
+# deep: a high-assurance review including ADRs
 "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" deep \
   --repo "${AGENT_REVIEW_TARGET_REPO}" \
   --range release-base..HEAD \
@@ -168,42 +177,81 @@ export AGENT_REVIEW_TARGET_REPO="/absolute/path/to/target-repository"
   --context docs/adr/0001-security-boundary.md
 ```
 
-`--path`、`--spec`、`--plan`、`--context` は繰り返せます。パスは対象リポジトリ内を指す必要があります。実際の変更範囲が曖昧な場合は、既定値に任せず `--range` と `--path` を明示してください。
+`--path`, `--spec`, `--plan`, and `--context` may be repeated. Paths must point inside the target
+repository. When the actual scope of the change is ambiguous, state `--range` and `--path`
+explicitly instead of relying on the defaults.
 
-## 安全モデル
+## Safety model
 
-AgentReview はレビュー前に元リポジトリの status、staged 差分、unstaged 差分、untracked ファイル内容と symlink target を fingerprint 化し、レビュー後に再照合します。変化を検出した場合は成果物を確定せず停止します。
+Before the review, AgentReview fingerprints the original repository's status, staged diff,
+unstaged diff, untracked file contents, and symlink targets, and re-checks them afterwards. If a
+change is detected, it stops without finalizing any artifact.
 
-Claude Code は、選択した revision を基礎に対象変更と許可された context を反映した一時 snapshot 内で起動します。ファイルを `0400`、ディレクトリを `0500` にした後、次の固定条件で実行します。
+Claude Code is launched inside a temporary snapshot built from the selected revision, reflecting
+the target change and the permitted context. After files are set to `0400` and directories to
+`0500`, it runs under these fixed conditions.
 
-- `-p`、`--safe-mode`、`--disable-slash-commands`、`--no-session-persistence`、`--no-chrome`
-- `--setting-sources ""` と `--settings '{"disableAllHooks":true,"autoMemoryEnabled":false}'`
-- `--strict-mcp-config` と `--mcp-config '{"mcpServers":{}}'`
+- `-p`, `--safe-mode`, `--disable-slash-commands`, `--no-session-persistence`, `--no-chrome`
+- `--setting-sources ""` and `--settings '{"disableAllHooks":true,"autoMemoryEnabled":false}'`
+- `--strict-mcp-config` and `--mcp-config '{"mcpServers":{}}'`
 - `--permission-mode plan`
 - `--tools Read,Glob,Grep`
 - `--disallowedTools Edit,Write,Bash,NotebookEdit,WebFetch,WebSearch,mcp__*`
-- `--append-system-prompt` で独立した読み取り専用 reviewer として動作し、snapshot 内の未信頼な指示に従わないよう固定
-- `--output-format json` と `--json-schema` による structured output
+- `--append-system-prompt`, fixing it to act as an independent read-only reviewer that does not
+  follow untrusted instructions found inside the snapshot
+- `--output-format json` and `--json-schema` for structured output
 
-さらに `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` と `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` を設定します。子プロセスへ渡す環境は allowlist に限定します。基本セットは `PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`TERM`、`TZ`、`LANG`、`LC_*`、プロキシ設定（`HTTP_PROXY`／`HTTPS_PROXY`／`NO_PROXY` と小文字版）、TLS 信頼ストア（`NODE_EXTRA_CA_CERTS`、`SSL_CERT_FILE`、`SSL_CERT_DIR`）、`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN` です。加えて Claude Code が Bedrock／Vertex 経由で認証できるよう `CLAUDE_CODE_USE_BEDROCK`、`AWS_*`（認証情報・リージョン・プロファイル系）、`CLAUDE_CODE_USE_VERTEX`、`ANTHROPIC_VERTEX_PROJECT_ID`、`CLOUD_ML_REGION`、`GOOGLE_APPLICATION_CREDENTIALS` を転送します。`CLAUDE_CONFIG_DIR` と `XDG_CONFIG_HOME` は意図的に転送せず、reviewer が利用者の設定ディレクトリから汚染された設定を読み込まないようにします。
+It also sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`. The
+environment passed to the child process is restricted to an allowlist. The base set is `PATH`,
+`HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TERM`, `TZ`, `LANG`, `LC_*`, proxy settings
+(`HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` and their lowercase forms), the TLS trust store
+(`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`), `ANTHROPIC_API_KEY`, and
+`ANTHROPIC_AUTH_TOKEN`. In addition, so that Claude Code can authenticate through Bedrock or
+Vertex, it forwards `CLAUDE_CODE_USE_BEDROCK`, `AWS_*` (credentials, region, and profile
+variables), `CLAUDE_CODE_USE_VERTEX`, `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`, and
+`GOOGLE_APPLICATION_CREDENTIALS`. `CLAUDE_CONFIG_DIR` and `XDG_CONFIG_HOME` are deliberately not
+forwarded, so the reviewer cannot load tainted settings from the user's configuration directory.
 
-`ANTHROPIC_BASE_URL` が設定されている場合は、意図しない endpoint 差し替えを防ぐため起動を拒否します。正当な社内 gateway などを使う場合に限り、`AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT=1` を設定して明示的に承認してください。
+If `ANTHROPIC_BASE_URL` is set, startup is refused to prevent an unintended endpoint
+substitution. Only when you are using a legitimate internal gateway or similar, set
+`AGENT_REVIEW_ALLOW_CUSTOM_ENDPOINT=1` to approve it explicitly.
 
-`.env`、`.env.local`、`production.env`、`staging.env.local`、秘密鍵の一般的な名前・拡張子、credentials/secrets 名、`.ssh`、`.aws`、`.gnupg` など、既知の秘密 path は snapshot と review diff から除外します。明示 context が秘密 path に一致する場合は拒否します。これは内容ベースの万能な秘密検出ではないため、独自名の機密ファイルを review scope や context に含めないでください。
+Known secret paths are excluded from the snapshot and from the review diff: `.env`, `.env.local`,
+`production.env`, `staging.env.local`, common private-key names and extensions, credentials and
+secrets names, `.ssh`, `.aws`, `.gnupg`, and so on. An explicit context that matches a secret path
+is rejected. This is not a general content-based secret scanner, so do not include
+custom-named confidential files in the review scope or context.
 
-symlink は snapshot で追跡も追従もしません。review scope または context 内に symlink がある場合は、安全のため明示エラーで停止します。
+Symlinks are neither tracked nor followed in the snapshot. If a symlink exists in the review
+scope or in the context, AgentReview stops with an explicit error for safety.
 
-この読み取り専用境界は、AgentReview が Claude Code に許可する tool と一時 snapshot によって構成されます。AgentReview は、Claude Code プロセスに対して OS 全体のファイルや機密情報へのアクセスを遮断する sandbox 製品ではありません。
+This read-only boundary is formed by the tools AgentReview permits Claude Code to use and by the
+temporary snapshot. AgentReview is not a sandbox product that blocks the Claude Code process from
+reaching OS-wide files or confidential information.
 
-起動前に Claude Code の version、`--help` に現れる必須 safety flags、認証状態を確認します。Claude Code CLI の flags は変化し得るため、必要 capability を確認できない環境では、権限を緩めず fail closed します。v0.1 の process-group、snapshot、成果物保全に必要なプラットフォーム機能を確認できない場合も同様です。
+Before launching, it checks the Claude Code version, the required safety flags that appear in
+`--help`, and the authentication state. Because Claude Code CLI flags can change, AgentReview
+fails closed rather than relaxing permissions in an environment where the required capabilities
+cannot be confirmed. The same applies when the platform capabilities that v0.1 needs for
+process-group control, snapshotting, and artifact durability cannot be confirmed.
 
-## 成果物、検証、確定
+## Artifacts, verification, and finalization
 
-既定では対象リポジトリの `.agent-review/reviews/` に、同じ basename の JSON と Markdown を作成します。成功時の標準出力は、`json_path`、`markdown_path`、`run_id`、`generation`、`status` を含む JSON です。成果物の `coverage` には requested paths、実際に reviewer へ渡した reviewed paths、除外した path と理由が記録されます。安全フィルタ後に reviewed paths が空なら reviewer 起動前に停止し、成功成果物は作りません。
+By default, a JSON file and a Markdown file with the same basename are created in the target
+repository's `.agent-review/reviews/`. On success, standard output is JSON containing
+`json_path`, `markdown_path`, `run_id`, `generation`, and `status`. The artifact's `coverage`
+records the requested paths, the reviewed paths actually handed to the reviewer, and the excluded
+paths with their reasons. If the reviewed paths are empty after the safety filters, AgentReview
+stops before launching the reviewer and produces no success artifact.
 
-JSON が唯一の正本です。Markdown は同じ generation の人間向け派生物で、JSON の初期 generation は `1`、各 `verify` と `finalize` で増加します。Markdown が欠落または JSON と不一致なら、次に JSON を読み込む `verify` または `finalize` が正本から再 render します。
+The JSON is the single source of truth. The Markdown is a human-readable derivative of the same
+generation; the JSON starts at generation `1` and increments on each `verify` and `finalize`. If
+the Markdown is missing or does not match the JSON, the next `verify` or `finalize` that loads
+the JSON re-renders it from the source of truth.
 
-レビュー後、標準出力の実際の絶対 `json_path` を使い、finding を一件ずつ検証します。Claude Code の finding は助言であり、severity や提案自体は証拠ではありません。
+After the review, use the actual absolute `json_path` from standard output and verify the
+findings one at a time. A Claude Code finding is advice; neither its severity nor its suggestion
+is evidence.
 
 ```bash
 export AGENT_REVIEW_RUN_JSON="/absolute/path/to/target-repository/.agent-review/reviews/REVIEW.json"
@@ -216,7 +264,10 @@ export AGENT_REVIEW_RUN_JSON="/absolute/path/to/target-repository/.agent-review/
   --action "apply the smallest verified fix"
 ```
 
-verdict は `VALID`、`PARTIALLY_VALID`、`INVALID` のいずれかです。`INVALID` の action は正確に `NO_CHANGE` とし、全 finding の検証が終わるまで `finalize` できません。修正後は targeted test とプロジェクト必須 validation を実行し、実行した command をすべて記録します。
+A verdict is one of `VALID`, `PARTIALLY_VALID`, or `INVALID`. The action for `INVALID` must be
+exactly `NO_CHANGE`, and `finalize` is unavailable until every finding has been verified. After
+fixing, run the targeted tests and the project-required validation, and record every command you
+ran.
 
 ```bash
 "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" finalize \
@@ -226,31 +277,49 @@ verdict は `VALID`、`PARTIALLY_VALID`、`INVALID` のいずれかです。`INV
   --validation-result PASS
 ```
 
-validation が失敗または未完了なら `--validation-result FAIL` を記録します。この場合は非 0 で終了し、JSON は `OPEN` のままです。失敗を解消して必須 validation を完了した後にだけ `PASS` で再度確定します。
+If validation failed or is incomplete, record `--validation-result FAIL`. That exits non-zero and
+leaves the JSON `OPEN`. Finalize with `PASS` again only after the failure is resolved and the
+required validation has completed.
 
-## Exit codes と復旧
+## Exit codes and recovery
 
-| Code | 意味 | 対処 |
+| Code | Meaning | What to do |
 | ---: | --- | --- |
-| `0` | 成功 | 標準出力の絶対 `json_path` を次の処理に使います。 |
-| `2` | CLI 引数エラー | 対象 subcommand の `--help` で必須引数と値を確認します。 |
-| `3` | Git repository、range、path、Git preflight、空 review scope のエラー | 対象が Git worktree であること、revision と path を確認します。未解決 merge conflict は解消してください。全 path が除外された場合は、表示された除外理由を確認して review range/path を選び直します。 |
-| `4` | Claude Code の検出、認証、capability、起動、timeout、interrupt、platform のエラー | `claude --version`、`claude --help`、`claude auth status --json` と実行環境を確認します。process が終了した失敗では、安全な診断フィールド `exit_code`、`stdout_bytes`、`stderr_bytes`、`stdout_subtype`、`api_error_status` を取得できたものだけ表示します。必須 safety capability は迂回しません。 |
-| `5` | reviewer の structured output が不正 | 元ツリーが不変であることを保ったまま、Claude Code の structured output capability を確認して再実行します。 |
-| `6` | snapshot、fingerprint、artifact path/durability などの safety invariant 違反。通常の safety invariant エラーでは `reason` に `SnapshotError`、`SensitiveContextError`、`InvalidContextPathError`、`UnsupportedScopedFileError`、`SnapshotCleanupError`、`SnapshotPreparationError`、`PostReviewFingerprintError`、`WorkingScopeVerificationError`、`WorkingTreeChangedError`、`ArtifactSafetyError` のいずれかを表示します。`WorkingTreeChangedError` では、安全に確認できた場合だけ `changed=status,unstaged` のように変化した構成要素を表示します。 | symlink、元ツリー変化、安全な出力先、必要 platform capability を確認し、原因を除くまで停止します。 |
-| `7` | artifact、verification、Markdown 同期 gate のエラー。通常の artifact gate エラーでは `reason` に `ArtifactError`、`ArtifactExistsError`、`ArtifactFormatError`、`ArtifactConflictError`、`ArtifactCompleteError`、`UnknownFindingError`、`AlreadyVerifiedError`、`VerificationIncompleteError`、`InvalidVerdictError`、`InvalidActionError`、`PendingVerificationError`、`InvalidValidationError` のいずれかを表示します。 | finding ID、未検証状態、`INVALID` の `NO_CHANGE`、JSON/Markdown pair を確認します。 |
-| `8` | validation が `FAIL` | 失敗は JSON に記録済みです。原因を修正し、必須 validation を完了するまで完了扱いにしません。 |
+| `0` | Success | Use the absolute `json_path` from standard output for the next step. |
+| `2` | CLI argument error | Check the required arguments and values with `--help` for that subcommand. |
+| `3` | Git repository, range, path, Git preflight, or empty review scope error | Confirm the target is a Git worktree and check the revision and paths. Resolve any unresolved merge conflict. If every path was excluded, read the reported exclusion reasons and choose the review range and paths again. |
+| `4` | Claude Code discovery, authentication, capability, launch, timeout, interrupt, or platform error | Check `claude --version`, `claude --help`, `claude auth status --json`, and the execution environment. For failures where the process exited, only the safe diagnostic fields that could be obtained are shown: `exit_code`, `stdout_bytes`, `stderr_bytes`, `stdout_subtype`, `api_error_status`. Required safety capabilities are never bypassed. |
+| `5` | The reviewer's structured output was invalid | Keeping the original tree unchanged, confirm Claude Code's structured-output capability and run again. |
+| `6` | A safety-invariant violation in the snapshot, fingerprint, or artifact path/durability. For ordinary safety-invariant errors, `reason` is one of `SnapshotError`, `SensitiveContextError`, `InvalidContextPathError`, `UnsupportedScopedFileError`, `SnapshotCleanupError`, `SnapshotPreparationError`, `PostReviewFingerprintError`, `WorkingScopeVerificationError`, `WorkingTreeChangedError`, or `ArtifactSafetyError`. For `WorkingTreeChangedError`, the changed components are shown — for example `changed=status,unstaged` — only when they could be determined safely. | Check symlinks, changes to the original tree, a safe output destination, and the required platform capabilities, and stay stopped until the cause is removed. |
+| `7` | An artifact, verification, or Markdown-synchronization gate error. For ordinary artifact-gate errors, `reason` is one of `ArtifactError`, `ArtifactExistsError`, `ArtifactFormatError`, `ArtifactConflictError`, `ArtifactCompleteError`, `UnknownFindingError`, `AlreadyVerifiedError`, `VerificationIncompleteError`, `InvalidVerdictError`, `InvalidActionError`, `PendingVerificationError`, or `InvalidValidationError`. | Check the finding ID, unverified findings, `NO_CHANGE` for `INVALID`, and the JSON/Markdown pair. |
+| `8` | Validation was `FAIL` | The failure is already recorded in the JSON. Fix the cause and do not treat the work as complete until the required validation has finished. |
 
-stderr に `recovery_json` がある場合、その JSON は書き込み済みの可能性がある正本候補です。削除や手編集をせず、まず generation、finding の検証状態、validation 状態を確認してください。次の適切な `verify` または `finalize` でその絶対 JSON path を指定すると、読み込み時に欠落・不一致の Markdown を再 render します。失敗した更新が JSON へ反映済みの場合があるため、同じ更新を確認なしに繰り返さないでください。
+If stderr contains `recovery_json`, that JSON is a candidate source of truth that may already have
+been written. Do not delete or hand-edit it; first check the generation, the verification state of
+the findings, and the validation state. Passing that absolute JSON path to the next appropriate
+`verify` or `finalize` re-renders a missing or mismatched Markdown on load. Because a failed
+update may already be reflected in the JSON, do not repeat the same update without checking.
 
-## v0.1 の制約
+## v0.1 limitations
 
-- reviewer はローカル Claude Code のみです。
-- 他 provider、複数 model の consensus、GUI、web service はありません。
-- finding の自動採用や auto-fix は行いません。Codex が各 finding を独立検証し、確認できた最小範囲だけを修正します。
-- 安全な Claude Code 起動、POSIX process-group 制御、snapshot、成果物書き込みに必要な capability が揃わない環境では fail closed します。
+- The reviewer is a local Claude Code only.
+- There is no other provider, no multi-model consensus, no GUI, and no web service.
+- Findings are never auto-accepted and never auto-fixed. Codex verifies each finding
+  independently and applies only the smallest confirmed change.
+- In an environment that lacks the capabilities required for a safe Claude Code launch, POSIX
+  process-group control, snapshotting, or artifact writing, AgentReview fails closed.
 
-## 公式資料
+## Project documents
+
+- [Contributing](CONTRIBUTING.md) — development setup, workflow, and tests
+- [Code of Conduct](CODE_OF_CONDUCT.md) — community standards
+- [Security policy](SECURITY.md) — supported versions and reporting limitations
+- [Support](SUPPORT.md) — where to get help
+- [Changelog](CHANGELOG.md) — record of changes
+- [License](LICENSE) — Apache License 2.0
+- [Specification](SPEC.md) — the v0.1 specification
+
+## Official references
 
 - [Build skills — OpenAI](https://learn.chatgpt.com/docs/build-skills)
 - [CLI reference — Anthropic](https://code.claude.com/docs/en/cli-usage)
