@@ -616,23 +616,30 @@ def _ignored_fingerprint(root: Path) -> tuple[bytes, int]:
     result = _git_read(
         root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
     )
-    return _fingerprint_records(root, result.stdout)
+    return _fingerprint_records(root, result.stdout, allow_directory_markers=True)
 
 
-def _fingerprint_records(root: Path, listing: bytes) -> tuple[bytes, int]:
+def _fingerprint_records(
+    root: Path, listing: bytes, *, allow_directory_markers: bool = False
+) -> tuple[bytes, int]:
     records = sorted(path for path in listing.split(b"\0") if path)
     digest = hashlib.sha256()
     included_count = 0
     for encoded_relative in records:
         relative = os.fsdecode(encoded_relative)
-        try:
-            kind = b"file"
-            content_digest = _hash_regular_file_without_following(root, relative)
-        except _RootedFinalSymlink:
-            kind = b"link"
-            content_digest = _hash_rooted_symlink(root, relative)
-        except _RootedSpecialFile:
-            continue
+        if allow_directory_markers and encoded_relative.endswith(b"/"):
+            _validate_tree_path(os.fsdecode(encoded_relative[:-1]))
+            kind = b"directory-marker"
+            content_digest = _sha256(b"")
+        else:
+            try:
+                kind = b"file"
+                content_digest = _hash_regular_file_without_following(root, relative)
+            except _RootedFinalSymlink:
+                kind = b"link"
+                content_digest = _hash_rooted_symlink(root, relative)
+            except _RootedSpecialFile:
+                continue
         included_count += 1
         digest.update(len(encoded_relative).to_bytes(8, "big"))
         digest.update(encoded_relative)

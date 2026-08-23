@@ -2496,6 +2496,46 @@ class WorktreeFingerprintTests(unittest.TestCase):
         self.assertFalse(comparison.changed)
         self.assertFalse(comparison.ignored_changed)
 
+    def test_ignored_nested_repository_marker_is_fingerprinted_without_traversal(
+        self,
+    ) -> None:
+        from agent_review import snapshot
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_repository(Path(temp_dir))
+            (repo / ".gitignore").write_text("ignored-repo/\n", encoding="utf-8")
+            fixture_git(repo, "add", ".gitignore")
+            fixture_git(repo, "commit", "-q", "-m", "ignore nested repository")
+            ignored_repo = repo / "ignored-repo"
+            ignored_repo.mkdir()
+            fixture_git(ignored_repo, "init", "-q")
+            (ignored_repo / "payload.txt").write_text("first\n", encoding="utf-8")
+
+            listing = fixture_git(
+                repo,
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ).stdout
+            self.assertEqual(listing, b"ignored-repo/\0")
+
+            try:
+                before = snapshot.fingerprint_worktree(repo)
+                (ignored_repo / "payload.txt").write_text(
+                    "second\n", encoding="utf-8"
+                )
+                after = snapshot.fingerprint_worktree(repo)
+            except snapshot.SnapshotError:
+                self.fail("ignored nested repository marker was rejected")
+
+        comparison = snapshot.compare_fingerprints(before, after)
+
+        self.assertEqual(before.ignored_file_count, 1)
+        self.assertFalse(comparison.changed)
+        self.assertFalse(comparison.ignored_changed)
+
     def test_finding_09_ignored_untracked_changes_do_not_invalidate_fingerprint(self) -> None:
         from agent_review import snapshot
 
