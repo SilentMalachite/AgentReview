@@ -2,6 +2,43 @@
 
 AgentReview は、Codex の変更をローカルの Claude Code に読み取り専用でレビューさせ、Codex が各 finding を独立検証するための skill です。
 
+## これは何をするものか
+
+コーディングエージェントは自分の変更を自己レビューできますが、実装中に置いた前提をそのまま
+引き継いでしまいます。別モデルの視点を入れると、正しさの欠陥、仕様との齟齬、リグレッション、
+抜けたエッジケース、アーキテクチャ違反、セキュリティ問題、テスト不足が見つかります。
+
+一方で、外部 AI のレビューは誤検知と主観的な提案も生みます。そこで AgentReview は 2 段構えに
+します。**レビューを出すのは Claude Code、正しさを決めるのは Codex** です。
+
+処理は 3 段階です。
+
+1. **Codex がレビューを依頼する** — レビュー範囲（`--range` と `--path`）と深さ
+   （`quick` / `milestone` / `deep`）を決めて `scripts/agent-review` を実行します
+2. **Claude Code が読み取り専用でレビューする** — 元リポジトリではなく一時 snapshot に対し、
+   `Read` / `Glob` / `Grep` だけを許可した固定条件で起動し、severity と根拠を持つ finding を
+   structured output で返します
+3. **Codex が各 finding を独立検証する** — `verify` で finding ごとに `VALID` /
+   `PARTIALLY_VALID` / `INVALID` を記録し、確認できた最小範囲だけを修正します。全 finding の
+   検証と必須 validation が終わって初めて `finalize` できます
+
+Claude Code の finding は助言であって証拠ではありません。severity や提案そのものを根拠に
+変更してはいけません。AgentReview は Claude Code を権威にするための道具ではなく、独立した
+視点を導入しつつ、最終的な技術判断をプロジェクトの仕様とテストに基づいて Codex に残すための
+道具です。
+
+### 何が出てくるか
+
+対象リポジトリの `.agent-review/reviews/` に、同じ basename の JSON と Markdown が作られます。
+JSON が唯一の正本で、finding、その検証記録、レビュー範囲の coverage（実際にレビューした path、
+除外した path とその理由）、validation の実行記録が残ります。Markdown は同じ内容の人間向け
+派生物です。
+
+### 何をしないか
+
+元リポジトリは変更しません。finding の自動採用も auto-fix も行いません。他 provider や複数
+model の consensus、GUI、web service もありません。詳細は「v0.1 の制約」を参照してください。
+
 ## 前提
 
 - POSIX 環境（macOS / Linux）。snapshot は `O_NOFOLLOW`、`O_DIRECTORY`、`os.supports_dir_fd` を必須とするため、Windows では materialize 前に fail closed します
