@@ -125,24 +125,20 @@ class ReviewerError(RuntimeError):
         self.diagnostic = diagnostic
 
 
-class ClaudeExecutableNotFound(ReviewerError):
-    """Claude Code could not be found on PATH."""
+class ReviewerExecutableNotFound(ReviewerError):
+    """A reviewer backend executable could not be found on PATH."""
 
 
-class ClaudeCapabilityError(ReviewerError):
-    """The installed Claude CLI cannot prove the required safety contract."""
+class ReviewerCapabilityError(ReviewerError):
+    """A reviewer backend cannot prove the required safety contract."""
 
 
-class ClaudeCustomEndpointError(ClaudeCapabilityError):
-    """A custom Anthropic endpoint was not explicitly acknowledged."""
+class ReviewerAuthenticationError(ReviewerError):
+    """A reviewer backend's authentication could not be established safely."""
 
 
-class ClaudeAuthenticationError(ReviewerError):
-    """Claude Code authentication could not be established safely."""
-
-
-class ClaudeInvocationError(ReviewerError):
-    """Claude Code failed during reviewer invocation."""
+class ReviewerInvocationError(ReviewerError):
+    """A reviewer backend failed during invocation."""
 
     def __init__(
         self,
@@ -157,16 +153,44 @@ class ClaudeInvocationError(ReviewerError):
         self.api_error_status = api_error_status
 
 
-class ReviewerInterruptedError(ClaudeInvocationError):
-    """The reviewer was interrupted after its process group was cleaned up."""
-
-
-class ClaudeOutputError(ReviewerError):
-    """Claude Code returned malformed or contract-invalid structured output."""
+class ReviewerOutputError(ReviewerError):
+    """A reviewer backend returned malformed or contract-invalid output."""
 
 
 class UnsupportedReviewerPlatform(ReviewerError):
     """The v0.1 process-group safety model is unavailable on this platform."""
+
+
+class ClaudeExecutableNotFound(ReviewerExecutableNotFound):
+    """Claude Code could not be found on PATH."""
+
+
+class ClaudeCapabilityError(ReviewerCapabilityError):
+    """The installed Claude CLI cannot prove the required safety contract."""
+
+
+class ClaudeCustomEndpointError(ClaudeCapabilityError):
+    """A custom Anthropic endpoint was not explicitly acknowledged."""
+
+
+class ClaudeAuthenticationError(ReviewerAuthenticationError):
+    """Claude Code authentication could not be established safely."""
+
+
+class ClaudeInvocationError(ReviewerInvocationError):
+    """Claude Code failed during reviewer invocation."""
+
+
+class ReviewerInterruptedError(ReviewerInvocationError):
+    """A reviewer was interrupted after its process group was cleaned up."""
+
+
+class ClaudeInterruptedError(ReviewerInterruptedError, ClaudeInvocationError):
+    """Claude Code was interrupted after its process group was cleaned up."""
+
+
+class ClaudeOutputError(ReviewerOutputError):
+    """Claude Code returned malformed or contract-invalid structured output."""
 
 
 @runtime_checkable
@@ -282,7 +306,7 @@ def _run_probe(
     if timed_out:
         raise error_type(f"Claude Code {stage} timed out")
     if interrupted:
-        raise ReviewerInterruptedError(f"Claude Code {stage} was interrupted")
+        raise ClaudeInterruptedError(f"Claude Code {stage} was interrupted")
     if process.returncode != 0:
         raise error_type(
             f"Claude Code {stage} failed with exit code {process.returncode}",
@@ -427,7 +451,7 @@ class ClaudeCodeReviewer:
                 f"Claude Code review timed out after {invocation_timeout:g} seconds"
             )
         if interrupted:
-            raise ReviewerInterruptedError("Claude Code review was interrupted")
+            raise ClaudeInterruptedError("Claude Code review was interrupted")
 
         if process.returncode != 0:
             exit_code = process.returncode

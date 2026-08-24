@@ -1065,5 +1065,70 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class NeutralReviewerErrorTests(unittest.TestCase):
+    def test_neutral_output_error_exits_five(self) -> None:
+        from agent_review.reviewer import ReviewerOutputError
+
+        with mock.patch(
+            "agent_review.cli.run_review",
+            side_effect=ReviewerOutputError("PRIVATE body"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["quick", "--repo", "."])
+        self.assertEqual(code, 5)
+        self.assertNotIn("PRIVATE", stderr.getvalue())
+
+    def test_neutral_executable_not_found_exits_four(self) -> None:
+        from agent_review.reviewer import ReviewerExecutableNotFound
+
+        with mock.patch(
+            "agent_review.cli.run_review",
+            side_effect=ReviewerExecutableNotFound("PRIVATE body"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["quick", "--repo", "."])
+        self.assertEqual(code, 4)
+        self.assertNotIn("PRIVATE", stderr.getvalue())
+
+    def test_neutral_capability_error_exits_four(self) -> None:
+        from agent_review.reviewer import ReviewerCapabilityError
+
+        with mock.patch(
+            "agent_review.cli.run_review",
+            side_effect=ReviewerCapabilityError("PRIVATE body"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["quick", "--repo", "."])
+        self.assertEqual(code, 4)
+        self.assertNotIn("PRIVATE", stderr.getvalue())
+
+    def test_claude_errors_remain_subclasses(self) -> None:
+        from agent_review.reviewer import (
+            ClaudeAuthenticationError,
+            ClaudeCapabilityError,
+            ClaudeExecutableNotFound,
+            ClaudeInvocationError,
+            ClaudeOutputError,
+            ReviewerAuthenticationError,
+            ReviewerCapabilityError,
+            ReviewerExecutableNotFound,
+            ReviewerInvocationError,
+            ReviewerOutputError,
+        )
+
+        self.assertTrue(issubclass(ClaudeOutputError, ReviewerOutputError))
+        self.assertTrue(
+            issubclass(ClaudeExecutableNotFound, ReviewerExecutableNotFound)
+        )
+        self.assertTrue(issubclass(ClaudeCapabilityError, ReviewerCapabilityError))
+        self.assertTrue(
+            issubclass(ClaudeAuthenticationError, ReviewerAuthenticationError)
+        )
+        self.assertTrue(issubclass(ClaudeInvocationError, ReviewerInvocationError))
+
+
 if __name__ == "__main__":
     unittest.main()

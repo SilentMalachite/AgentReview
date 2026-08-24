@@ -44,10 +44,14 @@ from .reviewer import (
     ClaudeCustomEndpointError,
     ClaudeExecutableNotFound,
     ClaudeInvocationError,
-    ClaudeOutputError,
     ProcessDiagnostic,
+    ReviewerAuthenticationError,
+    ReviewerCapabilityError,
     ReviewerError,
+    ReviewerExecutableNotFound,
     ReviewerInterruptedError,
+    ReviewerInvocationError,
+    ReviewerOutputError,
     UnsupportedReviewerPlatform,
 )
 from .snapshot import (
@@ -184,7 +188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise AssertionError("unreachable command")
         _print_success(paths, state)
         return 0
-    except ClaudeOutputError:
+    except ReviewerOutputError:
         _print_error("reviewer output was invalid")
         return 5
     except ReviewerInterruptedError as error:
@@ -223,6 +227,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_error(
             _claude_invocation_message(error) + _render_diagnostic(error)
         )
+        return 4
+    except ReviewerExecutableNotFound as error:
+        _print_error(
+            "reviewer executable was not found" + _render_diagnostic(error)
+        )
+        return 4
+    except ReviewerAuthenticationError as error:
+        _print_error("reviewer authentication failed" + _render_diagnostic(error))
+        return 4
+    except ReviewerCapabilityError as error:
+        _print_error(
+            "reviewer safety capabilities are unavailable"
+            + _render_diagnostic(error)
+        )
+        return 4
+    except ReviewerInvocationError as error:
+        _print_error("reviewer invocation failed" + _render_diagnostic(error))
         return 4
     except ReviewerError as error:
         _print_error("reviewer invocation failed" + _render_diagnostic(error))
