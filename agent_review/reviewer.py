@@ -14,14 +14,9 @@ import subprocess
 import time
 from typing import Protocol, runtime_checkable
 
-from agent_review.models import Finding, ReviewerOutput, Severity
-from agent_review.path_validation import is_canonical_finding_path
+from agent_review.models import ReviewerOutput
 from agent_review.prompt import reviewer_output_schema
 from agent_review.reviewer_contract import (
-    CATEGORIES as _CATEGORIES,
-    FINDING_ID as _FINDING_ID,
-    FINDING_KEYS as _FINDING_KEYS,
-    SEVERITIES as _SEVERITIES,
     strict_json_loads as _strict_json_loads,
     strict_utf8_decode as _strict_utf8_decode,
     strict_utf8_encode as _strict_utf8_encode,
@@ -591,22 +586,6 @@ def _reported_failure_metadata(
     ):
         api_error_status = None
     return reported_subtype, observed_subtype, api_error_status
-
-
-def _strict_utf8_encode(value: str) -> tuple[bool, bytes]:
-    try:
-        encoded = value.encode("utf-8", errors="strict")
-    except (UnicodeEncodeError, AttributeError):
-        return False, b""
-    return True, encoded
-
-
-def _strict_utf8_decode(value: bytes) -> tuple[bool, str]:
-    try:
-        decoded = value.decode("utf-8", errors="strict")
-    except (UnicodeDecodeError, AttributeError):
-        return False, ""
-    return True, decoded
 
 
 def parse_reviewer_output(stdout: str) -> ReviewerOutput:
