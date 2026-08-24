@@ -17,6 +17,16 @@ from typing import Protocol, runtime_checkable
 from agent_review.models import Finding, ReviewerOutput, Severity
 from agent_review.path_validation import is_canonical_finding_path
 from agent_review.prompt import reviewer_output_schema
+from agent_review.reviewer_contract import (
+    CATEGORIES as _CATEGORIES,
+    FINDING_ID as _FINDING_ID,
+    FINDING_KEYS as _FINDING_KEYS,
+    SEVERITIES as _SEVERITIES,
+    strict_json_loads as _strict_json_loads,
+    strict_utf8_decode as _strict_utf8_decode,
+    strict_utf8_encode as _strict_utf8_encode,
+    validate_findings,
+)
 
 
 STATIC_REVIEWER_GUARD = (
@@ -42,19 +52,6 @@ _REQUIRED_CAPABILITIES = (
     "--no-chrome",
     "--no-session-persistence",
 )
-_CATEGORIES = frozenset(
-    {
-        "correctness",
-        "security",
-        "spec-compliance",
-        "architecture",
-        "regression",
-        "edge-case",
-        "testing",
-        "maintainability",
-    }
-)
-_SEVERITIES = frozenset(severity.value for severity in Severity)
 _REPORTED_ERROR_SUBTYPES = frozenset(
     {
         "error_during_execution",
@@ -63,21 +60,6 @@ _REPORTED_ERROR_SUBTYPES = frozenset(
         "error_max_turns",
     }
 )
-_FINDING_KEYS = frozenset(
-    {
-        "id",
-        "severity",
-        "title",
-        "path",
-        "location",
-        "category",
-        "evidence",
-        "explanation",
-        "suggested_direction",
-    }
-)
-_FINDING_ID = re.compile(r"AR-[0-9]{3}\Z")
-_WINDOWS_DRIVE = re.compile(r"[A-Za-z]:")
 _HELP_OPTION = re.compile(
     r"(?<![A-Za-z0-9_-])--[A-Za-z0-9][A-Za-z0-9_-]*(?![A-Za-z0-9_-])"
 )
@@ -125,14 +107,6 @@ _REVIEWER_ENVIRONMENT_KEYS = frozenset(
         "GOOGLE_APPLICATION_CREDENTIALS",
     }
 )
-
-
-class _DuplicateJSONKey(ValueError):
-    pass
-
-
-class _InvalidJSONConstant(ValueError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -636,7 +610,7 @@ def _strict_utf8_decode(value: bytes) -> tuple[bool, str]:
 
 
 def parse_reviewer_output(stdout: str) -> ReviewerOutput:
-    """Validate the CLI envelope, then independently validate all findings."""
+    """Validate the Claude CLI envelope, then validate findings neutrally."""
     json_valid, envelope = _strict_json_loads(stdout)
     if not json_valid:
         raise ClaudeOutputError("Claude Code stdout was not valid unambiguous JSON")
@@ -653,120 +627,8 @@ def parse_reviewer_output(stdout: str) -> ReviewerOutput:
         raise ClaudeOutputError(
             "Claude Code structured_output must contain only findings"
         )
-    raw_findings = structured["findings"]
-    if type(raw_findings) is not list:
-        raise ClaudeOutputError("Claude Code findings must be an array")
-
-    seen_ids: set[str] = set()
-    findings: list[Finding] = []
-    for index, raw_finding in enumerate(raw_findings):
-        if type(raw_finding) is not dict:
-            raise ClaudeOutputError(f"finding {index} must be an object")
-        if set(raw_finding) != _FINDING_KEYS:
-            raise ClaudeOutputError(f"finding {index} has missing or extra fields")
-
-        identifier = _required_string(raw_finding, "id", index)
-        if _FINDING_ID.fullmatch(identifier) is None:
-            raise ClaudeOutputError(f"finding {index} has an invalid id")
-        if identifier in seen_ids:
-            raise ClaudeOutputError(f"finding {index} duplicates id {identifier}")
-        seen_ids.add(identifier)
-
-        severity_text = _required_string(raw_finding, "severity", index)
-        if severity_text not in _SEVERITIES:
-            raise ClaudeOutputError(
-                f"finding {index} has an unknown severity"
-            )
-        severity = Severity(severity_text)
-        category = _required_string(raw_finding, "category", index)
-        if category not in _CATEGORIES:
-            raise ClaudeOutputError(f"finding {index} has an unknown category")
-        path = _required_string(raw_finding, "path", index)
-        _validate_relative_path(path, index)
-
-        findings.append(
-            Finding(
-                id=identifier,
-                severity=severity,
-                title=_required_string(raw_finding, "title", index),
-                path=path,
-                location=_nullable_nonempty_string(raw_finding, "location", index),
-                category=category,
-                evidence=_required_string(raw_finding, "evidence", index),
-                explanation=_required_string(raw_finding, "explanation", index),
-                suggested_direction=_nullable_nonempty_string(
-                    raw_finding, "suggested_direction", index
-                ),
-            )
+    return ReviewerOutput(
+        findings=validate_findings(
+            structured["findings"], error=ClaudeOutputError
         )
-    return ReviewerOutput(findings=tuple(findings))
-
-
-def _required_string(
-    value: dict[str, object], key: str, index: int
-) -> str:
-    candidate = value[key]
-    if type(candidate) is not str or not candidate.strip():
-        raise ClaudeOutputError(
-            f"finding {index} field {key} must be a non-empty string"
-        )
-    return candidate
-
-
-def _nullable_nonempty_string(
-    value: dict[str, object], key: str, index: int
-) -> str | None:
-    candidate = value[key]
-    if candidate is None:
-        return None
-    if type(candidate) is not str or not candidate.strip():
-        raise ClaudeOutputError(
-            f"finding {index} field {key} must be null or a non-empty string"
-        )
-    return candidate
-
-
-def _validate_relative_path(value: str, index: int) -> None:
-    if is_canonical_finding_path(value):
-        return
-    if (
-        "\\" in value
-        or "\x00" in value
-        or any(ord(character) < 32 or ord(character) == 127 for character in value)
-        or value.startswith("/")
-        or _WINDOWS_DRIVE.match(value)
-    ):
-        raise ClaudeOutputError(f"finding {index} path must be relative POSIX")
-    raise ClaudeOutputError(
-        f"finding {index} path must be canonical and cannot traverse"
     )
-
-
-def _strict_json_loads(value: str) -> tuple[bool, object]:
-    def reject_duplicate_keys(
-        pairs: list[tuple[str, object]],
-    ) -> dict[str, object]:
-        result: dict[str, object] = {}
-        for key, item in pairs:
-            if key in result:
-                raise _DuplicateJSONKey(key)
-            result[key] = item
-        return result
-
-    try:
-        parsed = json.loads(
-            value,
-            object_pairs_hook=reject_duplicate_keys,
-            parse_constant=_reject_json_constant,
-        )
-    except ValueError:
-        # Malformed, duplicate, non-finite, and oversized-integer JSON is invalid.
-        return False, None
-    except RecursionError:
-        # Excessively deep JSON nesting is invalid.
-        return False, None
-    return True, parsed
-
-
-def _reject_json_constant(value: str) -> object:
-    raise _InvalidJSONConstant(value)
