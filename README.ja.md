@@ -7,7 +7,7 @@
 
 この文書は [README.md](README.md) の翻訳です。英語版が正本であり、内容が食い違う場合は英語版が優先します。
 
-AgentReview は、変更を Claude Code に渡して読み取り専用の snapshot 上で独立レビューさせ、修正を適用する前に Codex 自身がすべての finding を検証する、Codex 側の skill です。
+AgentReview は、変更を独立した reviewer（Claude Code または Grok Build）に渡して読み取り専用の snapshot 上でレビューさせ、修正を適用する前に主エージェント自身がすべての finding を検証する skill です。主エージェントは Codex、Claude Code、Cursor Agents などどれでもよく、AgentReview は主エージェントを識別も制御もしません。
 
 ## これは何をするものか
 
@@ -16,23 +16,23 @@ AgentReview は、変更を Claude Code に渡して読み取り専用の snapsh
 抜けたエッジケース、アーキテクチャ違反、セキュリティ問題、テスト不足が見つかります。
 
 一方で、外部 AI のレビューは誤検知と主観的な提案も生みます。そこで AgentReview は 2 段構えに
-します。**レビューを出すのは Claude Code、正しさを決めるのは Codex** です。
+します。**レビューを出すのは reviewer、正しさを決めるのは主エージェント** です。
 
 処理は 3 段階です。
 
-1. **Codex がレビューを依頼する** — レビュー範囲（`--range` と `--path`）と深さ
+1. **主エージェントがレビューを依頼する** — レビュー範囲（`--range` と `--path`）と深さ
    （`quick` / `milestone` / `deep`）を決めて `scripts/agent-review` を実行します
 2. **Claude Code が読み取り専用でレビューする** — 元リポジトリではなく一時 snapshot に対し、
    `Read` / `Glob` / `Grep` だけを許可した固定条件で起動し、severity と根拠を持つ finding を
    structured output で返します
-3. **Codex が各 finding を独立検証する** — `verify` で finding ごとに `VALID` /
+3. **主エージェントが各 finding を独立検証する** — `verify` で finding ごとに `VALID` /
    `PARTIALLY_VALID` / `INVALID` を記録し、確認できた最小範囲だけを修正します。全 finding の
    検証と必須 validation が終わって初めて `finalize` できます
 
-Claude Code の finding は助言であって証拠ではありません。severity や提案そのものを根拠に
-変更してはいけません。AgentReview は Claude Code を権威にするための道具ではなく、独立した
-視点を導入しつつ、最終的な技術判断をプロジェクトの仕様とテストに基づいて Codex に残すための
-道具です。
+reviewer の finding は助言であって証拠ではありません。severity や提案そのものを根拠に
+変更してはいけません。AgentReview は reviewer を権威にするための道具ではなく、独立した
+視点を導入しつつ、最終的な技術判断をプロジェクトの仕様とテストに基づいて主エージェントに
+残すための道具です。
 
 ### 何が出てくるか
 
@@ -110,10 +110,11 @@ claude --version
 claude auth status --json
 ```
 
-### 3. Codex から利用する
+### 3. コーディングエージェントから利用する
 
 Codex では `$agent-review` と指定します。skill が表示されない場合は Codex を再起動して
-ください。
+ください。他のコーディングエージェントは各々の方法で skill を呼び出します。AgentReview 自体は
+エージェント非依存で、すべて `scripts/agent-review` 経由で駆動します。
 
 ### 更新する
 
@@ -309,7 +310,7 @@ Claude Code の同種の失敗と同じ code、同じ安全な診断フィール
 
 - reviewer はローカル Claude Code のみです。
 - 他 provider、複数 model の consensus、GUI、web service はありません。
-- finding の自動採用や auto-fix は行いません。Codex が各 finding を独立検証し、確認できた最小範囲だけを修正します。
+- finding の自動採用や auto-fix は行いません。主エージェントが各 finding を独立検証し、確認できた最小範囲だけを修正します。
 - 安全な Claude Code 起動、POSIX process-group 制御、snapshot、成果物書き込みに必要な capability が揃わない環境では fail closed します。
 - v0.2 以降、`--reviewer grok` で第 2 の reviewer backend である Grok Build が使えます。上記の
   各項目は既定の `claude` reviewer について述べたものです。Grok Build には固有の追加制約が

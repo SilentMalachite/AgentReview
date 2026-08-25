@@ -9,7 +9,7 @@ AgentReview enables a primary coding agent to request an independent code review
 
 The first supported workflow is:
 
-**Codex -> Claude Code -> Codex verification**
+**Primary Agent -> Reviewer -> Primary Agent verification**
 
 The purpose is not to make Claude Code authoritative. The purpose is to introduce an independent model perspective while keeping final technical judgment with the primary agent and the project's specifications/tests.
 
@@ -35,12 +35,12 @@ AgentReview therefore requires a second stage: the primary agent verifies every 
 
 v0.1 MUST:
 
-1. Allow Codex to invoke a locally installed Claude Code CLI for independent review.
+1. Allow a primary agent to invoke a locally installed Claude Code CLI for independent review.
 2. Keep Claude Code in a review-only/read-only role.
 3. Support `quick`, `milestone`, and `deep` review modes.
 4. Provide Claude with enough scoped context to perform a useful review.
 5. Return structured findings with severity and evidence.
-6. Require Codex to classify each finding as `VALID`, `PARTIALLY_VALID`, or `INVALID`.
+6. Require the primary agent to classify each finding as `VALID`, `PARTIALLY_VALID`, or `INVALID`.
 7. Permit fixes only after independent verification.
 8. Work with ordinary Git repositories.
 9. Preserve uncommitted and unrelated user work.
@@ -78,7 +78,8 @@ Build**; it is implemented in v0.2 as described in §15.
 ## 5. Terminology
 
 **Primary Agent**  
-The coding agent responsible for implementation and final verification. In v0.1 this is Codex.
+The coding agent responsible for implementation and final verification. It may be Codex, Claude
+Code, Cursor Agents, or another coding agent; AgentReview neither identifies nor controls it.
 
 **Reviewer**  
 An independent external coding model. In v0.1 this is Claude Code.
@@ -169,9 +170,9 @@ Suggested categories:
 
 Maintainability findings must identify a concrete engineering risk; subjective cleanup suggestions should be omitted.
 
-### 6.5 Codex Verification
+### 6.5 Primary Agent Verification
 
-Codex verifies every finding independently.
+The primary agent verifies every finding independently.
 
 For every finding it records:
 
@@ -180,7 +181,7 @@ For every finding it records:
 - reasoning;
 - intended action.
 
-Codex must not treat reviewer confidence or severity as proof.
+The primary agent must not treat reviewer confidence or severity as proof.
 
 ### 6.6 Correction
 
@@ -354,7 +355,7 @@ agent-review deep
 As of v0.2, each of these accepts `--reviewer {claude,grok}`, defaulting to `claude` when
 omitted. See §15.1 for the full reviewer-selection contract.
 
-Exact integration syntax may depend on the Codex skill mechanism.
+Exact integration syntax depends on the primary agent's skill mechanism; in Codex it is the Codex skill mechanism.
 
 Optional arguments may later support explicit Git ranges or specification paths, but sensible repository-based defaults should be preferred.
 
@@ -390,7 +391,7 @@ The Grok Build integration should:
    every Grok review;
 3. preserve the same review modes (`quick`, `milestone`, `deep`);
 4. produce the same provider-neutral internal `ReviewerOutput` / Finding representation;
-5. preserve the same rule that reviewer findings are advisory and Codex independently verifies every finding;
+5. preserve the same rule that reviewer findings are advisory and the primary agent independently verifies every finding;
 6. perform provider-specific capability and authentication checks before review;
 7. fail closed if required safety or structured-output capabilities cannot be established;
 8. preserve the original repository and unrelated user work exactly as required for Claude Code;
@@ -422,7 +423,7 @@ Deep mode can inspect broader relevant architecture/security context while remai
 Reviewer findings contain severity, evidence/location where possible, and an explanation of impact.
 
 ### AC-07 — Independent verification
-Every finding receives a Codex verdict of `VALID`, `PARTIALLY_VALID`, or `INVALID` before correction.
+Every finding receives a primary-agent verdict of `VALID`, `PARTIALLY_VALID`, or `INVALID` before correction.
 
 ### AC-08 — No blind fixes
 An `INVALID` finding does not cause a code change solely to satisfy Claude.
@@ -445,7 +446,7 @@ v0.1 is complete when:
 
 - AC-01 through AC-12 are demonstrably satisfied;
 - automated tests cover core command construction, parsing, error paths, and safety behavior;
-- a real Codex -> Claude Code -> Codex verification workflow has been tested on a representative Git repository;
+- a real Primary Agent -> Claude Code -> Primary Agent verification workflow has been tested on a representative Git repository;
 - installation and usage are documented;
 - limitations are documented;
 - no additional reviewer backend is required for the v0.1 release.
@@ -457,7 +458,7 @@ Grok Build support is explicitly a **v0.2 feature** and must not block v0.1 rele
 v0.2 extends AgentReview from one reviewer backend to two: Claude Code and Grok Build.
 
 ```text
-Codex
+Primary Agent
   |
   +--> Claude Code
   |
@@ -467,7 +468,7 @@ selected reviewer
   |
 structured findings
   |
-Codex independent verification
+Primary Agent independent verification
 ```
 
 The caller selects the reviewer explicitly. v0.2 does not run both reviewers automatically and

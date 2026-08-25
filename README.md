@@ -4,8 +4,10 @@
 
 **English** | [日本語](README.ja.md)
 
-AgentReview is a Codex skill that sends changes to Claude Code for independent review in a
-read-only snapshot, then has Codex verify every finding before any fix is applied.
+AgentReview sends changes to an independent reviewer — Claude Code or Grok Build — for review
+in a read-only snapshot, then has your primary agent verify every finding before any fix is
+applied. The primary agent can be Codex, Claude Code, Cursor Agents, or another coding agent;
+AgentReview neither identifies nor controls it.
 
 ## What it does
 
@@ -15,25 +17,25 @@ specification, regressions, missed edge cases, architecture violations, security
 missing tests.
 
 At the same time, an external AI review also produces false positives and subjective
-suggestions. AgentReview therefore separates the two roles: **Claude Code produces the review,
-Codex decides what is true.**
+suggestions. AgentReview therefore separates the two roles: **the reviewer produces the review,
+your primary agent decides what is true.**
 
 The workflow has three stages.
 
-1. **Codex requests the review** — it decides the review scope (`--range` and `--path`) and the
+1. **The primary agent requests the review** — it decides the review scope (`--range` and `--path`) and the
    depth (`quick` / `milestone` / `deep`), then runs `scripts/agent-review`
 2. **Claude Code reviews read-only** — it runs against a temporary snapshot rather than the
    original repository, under fixed conditions that allow only `Read` / `Glob` / `Grep`, and
    returns findings with severity and evidence as structured output
-3. **Codex verifies each finding independently** — `verify` records `VALID` /
+3. **The primary agent verifies each finding independently** — `verify` records `VALID` /
    `PARTIALLY_VALID` / `INVALID` per finding, and only the smallest confirmed change is applied.
    `finalize` becomes available only after every finding is verified and the required validation
    has completed
 
-A Claude Code finding is advice, not evidence. Never make a change on the strength of a severity
-label or a suggestion alone. AgentReview is not a tool for making Claude Code authoritative; it
-introduces an independent perspective while leaving the final technical judgement with Codex,
-based on the project's specification and tests.
+A reviewer finding is advice, not evidence. Never make a change on the strength of a severity
+label or a suggestion alone. AgentReview is not a tool for making the reviewer authoritative; it
+introduces an independent perspective while leaving the final technical judgement with your
+primary agent, based on the project's specification and tests.
 
 ### What you get
 
@@ -114,9 +116,11 @@ claude --version
 claude auth status --json
 ```
 
-### 3. Use it from Codex
+### 3. Use it from your coding agent
 
-In Codex, refer to it as `$agent-review`. If the skill does not appear, restart Codex.
+In Codex, refer to it as `$agent-review`; if the skill does not appear, restart Codex. Other
+coding agents invoke skills their own way — AgentReview itself is agent-agnostic and is driven
+entirely through `scripts/agent-review`.
 
 ### Updating
 
@@ -362,7 +366,7 @@ fields as the equivalent Claude Code failure.
 
 - The reviewer is a local Claude Code only.
 - There is no other provider, no multi-model consensus, no GUI, and no web service.
-- Findings are never auto-accepted and never auto-fixed. Codex verifies each finding
+- Findings are never auto-accepted and never auto-fixed. The primary agent verifies each finding
   independently and applies only the smallest confirmed change.
 - In an environment that lacks the capabilities required for a safe Claude Code launch, POSIX
   process-group control, snapshotting, or artifact writing, AgentReview fails closed.

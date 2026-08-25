@@ -6,19 +6,19 @@ AgentReview is a cross-model code review skill for coding agents.
 
 The initial release (v0.1) targets this workflow:
 
-1. Codex is the primary implementation agent.
-2. Codex completes an implementation or milestone.
+1. A primary agent (Codex, Claude Code, Cursor Agents, or another coding agent) implements.
+2. The primary agent completes an implementation or milestone.
 3. AgentReview invokes Claude Code as an independent, read-only reviewer.
 4. Claude Code returns structured review findings.
-5. Codex independently verifies every finding.
-6. Codex fixes only findings it determines are valid or partially valid.
-7. Codex runs the relevant build and test suite after fixes.
+5. The primary agent independently verifies every finding.
+6. The primary agent fixes only findings it determines are valid or partially valid.
+7. The primary agent runs the relevant build and test suite after fixes.
 
 ## Core Principle
 
 External reviewer output is advisory, never authoritative.
 
-Codex MUST NOT blindly apply Claude Code's suggestions. Every finding must be independently verified against the actual code, tests, specification, architecture documentation, and relevant project decisions.
+The primary agent MUST NOT blindly apply the reviewer's suggestions. Every finding must be independently verified against the actual code, tests, specification, architecture documentation, and relevant project decisions.
 
 Each finding must be classified as:
 
@@ -34,11 +34,11 @@ A classification must include a short rationale.
 
 v0.1 implements only:
 
-- Codex -> Claude Code review.
+- Primary Agent -> Claude Code review.
 - Local Claude Code CLI invocation.
 - Read-only review behavior.
 - Structured review output.
-- Codex-side verification of review findings.
+- Primary-agent-side verification of review findings.
 - Three review depths: quick, milestone, deep.
 
 Do NOT add other reviewer backends, consensus systems, web services, GUIs, or unrelated orchestration to v0.1.
@@ -47,11 +47,11 @@ Do NOT add other reviewer backends, consensus systems, web services, GUIs, or un
 
 v0.2 is implemented. `agent-review quick|milestone|deep` accepts `--reviewer {claude,grok}`,
 defaulting to `claude`. There is no automatic fallback between backends: an unavailable,
-unauthenticated, or unsafe reviewer selection fails closed, and Codex/the user must explicitly
+unauthenticated, or unsafe reviewer selection fails closed, and the primary agent or the user must explicitly
 choose a different `--reviewer` and re-run.
 
 Grok Build (`GrokBuildReviewer`) reuses the same read-only snapshot, the same provider-neutral
-`ReviewerOutput` / `Finding` contract and validation, and the same Codex-side independent
+`ReviewerOutput` / `Finding` contract and validation, and the same primary-agent-side independent
 verification requirement as Claude Code. It runs under `--sandbox read-only` and
 `--permission-mode plan`, with an isolated `HOME` (and `GROK_HOME` pinned to the real Grok home
 for authentication), and fails closed before invocation if the installed CLI cannot prove its
@@ -178,7 +178,7 @@ Use:
 
 ## Verification
 
-After Claude Code returns findings, Codex must verify them individually.
+After the reviewer returns findings, the primary agent must verify them individually.
 
 For each finding:
 
@@ -216,8 +216,8 @@ A review result should include:
 - severity;
 - evidence;
 - reviewer rationale;
-- Codex verdict;
-- Codex verification rationale;
+- primary-agent verdict;
+- primary-agent verification rationale;
 - action taken;
 - validation result.
 

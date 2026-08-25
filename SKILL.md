@@ -1,11 +1,11 @@
 ---
 name: agent-review
-description: Use when Codex has completed a code change or milestone and needs an independent local Claude Code review at quick, milestone, or deep depth.
+description: Use when a coding agent has completed a code change or milestone and needs an independent local review by Claude Code or Grok Build at quick, milestone, or deep depth.
 ---
 
 # Agent Review
 
-Claude Code's findings are advisory. Codex decides their truth from repository evidence before making any change.
+The reviewer's findings are advisory. The primary agent decides their truth from repository evidence before making any change.
 
 Resolve and set two paths independently before invoking the CLI: `AGENT_REVIEW_SKILL_DIR` is the absolute directory containing this `SKILL.md`, while `AGENT_REVIEW_TARGET_REPO` is the absolute repository being reviewed. Do not derive the launcher from the target repository or the current working directory.
 
