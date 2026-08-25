@@ -6,8 +6,8 @@
 
 AgentReview sends changes to an independent reviewer — Claude Code or Grok Build — for review
 in a read-only snapshot, then has your primary agent verify every finding before any fix is
-applied. The primary agent can be Codex, Claude Code, Cursor Agents, or another coding agent;
-AgentReview neither identifies nor controls it.
+applied. AgentReview neither identifies nor controls the primary agent, so any coding agent can
+drive it; Codex is the documented integration.
 
 ## What it does
 

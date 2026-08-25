@@ -7,7 +7,7 @@
 
 この文書は [README.md](README.md) の翻訳です。英語版が正本であり、内容が食い違う場合は英語版が優先します。
 
-AgentReview は、変更を独立した reviewer（Claude Code または Grok Build）に渡して読み取り専用の snapshot 上でレビューさせ、修正を適用する前に主エージェント自身がすべての finding を検証する skill です。主エージェントは Codex、Claude Code、Cursor Agents などどれでもよく、AgentReview は主エージェントを識別も制御もしません。
+AgentReview は、変更を独立した reviewer（Claude Code または Grok Build）に渡して読み取り専用の snapshot 上でレビューさせ、修正を適用する前に主エージェント自身がすべての finding を検証する skill です。AgentReview は主エージェントを識別も制御もしないため、どのコーディングエージェントからでも駆動できます。文書化済みの統合は Codex です。
 
 ## これは何をするものか
 

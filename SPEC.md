@@ -78,8 +78,9 @@ Build**; it is implemented in v0.2 as described in §15.
 ## 5. Terminology
 
 **Primary Agent**  
-The coding agent responsible for implementation and final verification. It may be Codex, Claude
-Code, Cursor Agents, or another coding agent; AgentReview neither identifies nor controls it.
+The coding agent responsible for implementation and final verification. AgentReview neither
+identifies nor controls it, so any coding agent can fill this role; Codex is the documented
+integration.
 
 **Reviewer**  
 An independent external coding model. In v0.1 this is Claude Code.
