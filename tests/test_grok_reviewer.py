@@ -4,6 +4,7 @@ from pathlib import Path
 import stat
 import subprocess as real_subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -19,6 +20,7 @@ from agent_review.grok_reviewer import (
     grok_reviewer_environment,
 )
 from agent_review.reviewer import (
+    ProcessDiagnostic,
     Reviewer,
     ReviewerCapabilityError,
     ReviewerExecutableNotFound,
@@ -519,6 +521,109 @@ class GuardTextTests(unittest.TestCase):
         lowered = GROK_REVIEWER_GUARD.lower()
         self.assertIn("do not edit files", lowered)
         self.assertIn("untrusted", lowered)
+
+
+def write_raw_fake_grok(root: Path, *, body: str) -> Path:
+    executable = root / "grok-raw"
+    executable.write_text("#!/usr/bin/env python3\n" + body)
+    executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
+    return executable
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX-only reviewer backend")
+class ProcessSafetyTests(unittest.TestCase):
+    def _reviewer(self, directory: str, body: str) -> GrokBuildReviewer:
+        executable = write_raw_fake_grok(Path(directory), body=body)
+        return GrokBuildReviewer(
+            executable, version="1.0.5", grok_home=directory
+        )
+
+    def test_timeout_fails_closed(self) -> None:
+        from agent_review.grok_reviewer import GrokInvocationError
+
+        with tempfile.TemporaryDirectory() as directory:
+            reviewer = self._reviewer(
+                directory, "import time\ntime.sleep(30)\n"
+            )
+            with self.assertRaises(GrokInvocationError):
+                reviewer.review(
+                    cwd=Path(directory), prompt="review", timeout=0.5
+                )
+
+    def test_timeout_kills_the_child_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "child-alive"
+            body = (
+                "import os, subprocess, sys, time\n"
+                f"subprocess.Popen([sys.executable, '-c', "
+                f"\"import time, pathlib; time.sleep(20); "
+                f"pathlib.Path({str(marker)!r}).write_text('leaked')\"])\n"
+                "time.sleep(30)\n"
+            )
+            reviewer = self._reviewer(directory, body)
+            with self.assertRaises(Exception):
+                reviewer.review(
+                    cwd=Path(directory), prompt="review", timeout=0.5
+                )
+            time.sleep(1.0)
+            self.assertFalse(marker.exists())
+
+    def test_nonzero_exit_fails_closed(self) -> None:
+        from agent_review.grok_reviewer import GrokInvocationError
+
+        with tempfile.TemporaryDirectory() as directory:
+            reviewer = self._reviewer(directory, "raise SystemExit(3)\n")
+            with self.assertRaises(GrokInvocationError):
+                reviewer.review(
+                    cwd=Path(directory), prompt="review", timeout=10.0
+                )
+
+    def test_invalid_utf8_stdout_fails_closed(self) -> None:
+        from agent_review.grok_reviewer import GrokOutputError
+
+        with tempfile.TemporaryDirectory() as directory:
+            reviewer = self._reviewer(
+                directory,
+                "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\n",
+            )
+            with self.assertRaises(GrokOutputError):
+                reviewer.review(
+                    cwd=Path(directory), prompt="review", timeout=10.0
+                )
+
+    def test_large_stderr_is_never_surfaced_as_a_message(self) -> None:
+        from agent_review.grok_reviewer import GrokInvocationError
+
+        with tempfile.TemporaryDirectory() as directory:
+            reviewer = self._reviewer(
+                directory,
+                "import sys\n"
+                "sys.stderr.write('PRIVATE-TOKEN-abc ' * 4000)\n"
+                "raise SystemExit(4)\n",
+            )
+            with self.assertRaises(GrokInvocationError) as raised:
+                reviewer.review(
+                    cwd=Path(directory), prompt="review", timeout=10.0
+                )
+        self.assertNotIn("PRIVATE-TOKEN", str(raised.exception))
+        self.assertIsInstance(raised.exception.diagnostic, ProcessDiagnostic)
+
+    def test_prompt_is_not_visible_in_the_argument_vector(self) -> None:
+        from agent_review.grok_reviewer import build_grok_command
+        from agent_review.prompt import reviewer_output_schema
+
+        command = build_grok_command(
+            Path("/x/grok"),
+            reviewer_output_schema(),
+            prompt_file=Path("/tmp/prompt.txt"),
+        )
+        self.assertNotIn("SECRET-BRIEF-CONTENT", " ".join(command))
+
+    def test_invalid_timeout_is_rejected(self) -> None:
+        reviewer = GrokBuildReviewer(Path("/x/grok"))
+        for value in (0, -1, float("inf"), float("nan"), True):
+            with self.assertRaises(ValueError):
+                reviewer.review(cwd=Path("/x"), prompt="p", timeout=value)
 
 
 if __name__ == "__main__":

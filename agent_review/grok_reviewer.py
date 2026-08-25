@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 
 from agent_review.reviewer import (
+    ProcessDiagnostic,
     ReviewerAuthenticationError,
     ReviewerCapabilityError,
     ReviewerError,
@@ -20,9 +22,16 @@ from agent_review.reviewer import (
     _HELP_OPTION,
     _positive_timeout,
     _run_probe,
+    _safe_os_error,
+    _stop_process_group,
 )
-from agent_review.reviewer_contract import strict_json_loads
+from agent_review.reviewer_contract import (
+    strict_json_loads,
+    strict_utf8_decode,
+    strict_utf8_encode,
+)
 from agent_review.models import ReviewerOutput
+from agent_review.prompt import reviewer_output_schema
 
 
 PROVIDER = "Grok Build"
@@ -453,4 +462,124 @@ class GrokBuildReviewer:
         return self._version
 
     def review(self, *, cwd: Path, prompt: str, timeout: float) -> ReviewerOutput:
-        raise NotImplementedError  # Task 8
+        if os.name != "posix":
+            raise UnsupportedReviewerPlatform(
+                "Grok Build review requires POSIX process-group isolation"
+            )
+        invocation_timeout = _positive_timeout(timeout)
+        prompt_valid, prompt_bytes = strict_utf8_encode(prompt)
+        if not prompt_valid:
+            raise GrokInvocationError("Grok Build review prompt was not valid UTF-8")
+
+        with _isolated_home() as home:
+            prompt_path = Path(home) / "review-prompt.txt"
+            write_failed = False
+            try:
+                prompt_path.touch(mode=0o600)
+                prompt_path.write_bytes(prompt_bytes)
+            except OSError:
+                write_failed = True
+            if write_failed:
+                raise GrokInvocationError(
+                    "Grok Build reviewer prompt could not be staged safely"
+                ) from None
+            try:
+                command = build_grok_command(
+                    self._executable,
+                    reviewer_output_schema(),
+                    prompt_file=prompt_path,
+                )
+                environment = grok_reviewer_environment(
+                    home=home, grok_home=self._grok_home
+                )
+                return self._invoke(
+                    command,
+                    cwd=Path(cwd),
+                    environment=environment,
+                    timeout=invocation_timeout,
+                )
+            finally:
+                # Belt-and-braces: the prompt is removed as soon as the
+                # subprocess is done with it, rather than waiting for
+                # `_isolated_home()` to tear down the whole directory when
+                # this `with` block exits. Both layers cover every path
+                # (success, timeout, interrupt, and any other exception),
+                # since `_isolated_home()`'s TemporaryDirectory.__exit__
+                # always runs when this `with` block is left.
+                try:
+                    prompt_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _invoke(
+        self,
+        command: list[str],
+        *,
+        cwd: Path,
+        environment: dict[str, str],
+        timeout: float,
+    ) -> ReviewerOutput:
+        process: subprocess.Popen[bytes] | None = None
+        os_diagnostic: str | None = None
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                start_new_session=True,
+            )
+        except OSError as error:
+            os_diagnostic = _safe_os_error(error)
+        if os_diagnostic is not None:
+            raise GrokInvocationError(
+                "Grok Build reviewer could not start: " + os_diagnostic
+            )
+        assert process is not None
+
+        timed_out = False
+        interrupted = False
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _stop_process_group(process)
+            timed_out = True
+        except KeyboardInterrupt:
+            _stop_process_group(process)
+            interrupted = True
+
+        if timed_out:
+            raise GrokInvocationError(
+                f"Grok Build review timed out after {timeout:g} seconds"
+            )
+        if interrupted:
+            raise GrokInterruptedError("Grok Build review was interrupted")
+
+        if process.returncode != 0:
+            exit_code = process.returncode
+            error = GrokInvocationError(
+                f"Grok Build review failed with exit code {exit_code}; "
+                f"stdout_bytes={len(stdout)}, stderr_bytes={len(stderr)}",
+                diagnostic=ProcessDiagnostic(
+                    exit_code=exit_code,
+                    stdout_bytes=len(stdout),
+                    stderr_bytes=len(stderr),
+                ),
+            )
+            stdout = b""
+            stderr = b""
+            process = None
+            raise error
+
+        stdout_valid, decoded_stdout = strict_utf8_decode(stdout)
+        if not stdout_valid:
+            raise GrokOutputError("Grok Build stdout was not valid UTF-8")
+        return parse_grok_output(decoded_stdout)
+
+
+def parse_grok_output(stdout: str) -> ReviewerOutput:
+    """Stub. Task 9 implements the real Grok output envelope parser."""
+    raise GrokOutputError("Grok Build envelope parsing is not implemented yet")
