@@ -18,6 +18,7 @@ from agent_review.grok_reviewer import (
     GrokExecutableNotFound,
     GrokOutputError,
     GrokUnsafeConfigurationError,
+    _require_isolated_configuration,
     discover_grok_build,
     grok_reviewer_environment,
     parse_grok_output,
@@ -111,6 +112,43 @@ class ForbiddenFlagTests(unittest.TestCase):
             "--worktree",
         ):
             self.assertIn(flag, GROK_FORBIDDEN_FLAGS)
+
+
+class RequireIsolatedConfigurationScopeTests(unittest.TestCase):
+    """`scope` is folded into `_require_isolated_configuration`'s error
+    message only, per its own docstring - it must never be able to weaken
+    what the check actually enforces.
+    """
+
+    def test_scope_cannot_weaken_a_required_rejection(self) -> None:
+        # A report that must be rejected (a non-empty _MUST_BE_EMPTY field)
+        # stays rejected no matter what `scope` string is passed - including
+        # values that are neither of the two real callers' ("home",
+        # "project") ever pass.
+        leaked = base_inspect(hooks=[{"name": "on-start"}])
+        for scope in ("home", "project", "", "bogus-scope", "HOME"):
+            with self.assertRaises(GrokUnsafeConfigurationError):
+                _require_isolated_configuration(leaked, scope=scope)
+
+    def test_scope_does_not_change_which_fields_are_enforced(self) -> None:
+        # Same leaked report checked under both real scopes: the detected
+        # active field and its count must be identical: only the
+        # "{scope}-scope" phrase in the message may differ. Normalizing
+        # that phrase away and finding the messages then byte-identical
+        # proves the same field-detection logic ran regardless of scope.
+        leaked = base_inspect(mcpServers=[{"name": "remote"}])
+        messages: dict[str, str] = {}
+        for scope in ("home", "project"):
+            with self.assertRaises(GrokUnsafeConfigurationError) as caught:
+                _require_isolated_configuration(leaked, scope=scope)
+            messages[scope] = str(caught.exception)
+        self.assertIn("mcpServers=1", messages["home"])
+        self.assertIn("mcpServers=1", messages["project"])
+        normalized = {
+            scope: message.replace(f"{scope}-scope", "SCOPE")
+            for scope, message in messages.items()
+        }
+        self.assertEqual(normalized["home"], normalized["project"])
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX-only reviewer backend")
@@ -910,9 +948,10 @@ class ProjectScopeIsolationTests(unittest.TestCase):
         self,
     ) -> None:
         # The measured real threat (see grok_reviewer.py's _MUST_BE_EMPTY
-        # comment, and the module docstring for AgentReview's project-scope
-        # probe): a planted AGENTS.md / .claude/CLAUDE.md surfaces here as a
-        # non-empty projectInstructions array.
+        # comment, and _require_isolated_configuration()'s docstring for
+        # AgentReview's project-scope probe): a planted AGENTS.md /
+        # .claude/CLAUDE.md surfaces here as a non-empty projectInstructions
+        # array.
         with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir, tempfile.TemporaryDirectory() as grok_home:
             invoked_marker = Path(scratch) / "invoked.marker"
             leaked = base_inspect(

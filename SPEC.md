@@ -574,6 +574,14 @@ verified:
    malformed-output case, not a signal that the cause was turn exhaustion. Claude Code's equivalent
    event (`error_max_turns`) is instead a `ClaudeInvocationError` mapped to exit code `4` ("Claude
    Code turn limit reached"), a distinct and more specific signal that Grok does not have.
+6. **`--timeout` no longer bounds a Grok review's entire wall-clock.** Before the real invocation,
+   `GrokBuildReviewer.review()` reruns the `grok inspect --json` isolation check from the snapshot
+   root itself, under its own fixed, bounded `_PROJECT_SCOPE_PROBE_TIMEOUT` (10 seconds) —
+   separate from and in addition to the model invocation, which is the part `--timeout` bounds.
+   `--timeout` therefore still bounds only the model invocation; the total wall-clock for a Grok
+   review is that bound plus up to 10 more seconds of fixed local probe time, never model time.
+   Claude Code has no equivalent second probe, so `--timeout` continues to bound its entire call
+   unchanged.
 
 ### 15.4 v0.2 Acceptance Criteria
 

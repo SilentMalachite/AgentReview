@@ -39,6 +39,10 @@ SECRET_NAMES = {
 SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 SECRET_DIRS = {".ssh", ".aws", ".gnupg"}
 EXECUTION_CONFIG_DIRS = {".claude", ".codex", ".agents", ".grok", ".cursor"}
+# `.cursorrules`/`.cursorignore`: precautionary, not measured exploitable -
+# planted alongside AGENTS.md/.claude/CLAUDE.md, Grok Build 1.0.5's `grok
+# inspect --json` reported projectInstructions: 2 (only the latter two).
+# Kept anyway: Grok enables Cursor-format compatibility and this costs nothing.
 EXECUTION_CONFIG_FILES = {".mcp.json", ".claude.json", ".cursorrules", ".cursorignore"}
 PROJECT_INSTRUCTION_FILES = {"agents.md", "claude.md", "claude.local.md"}
 REVIEW_INPUT_FILES = {"review-brief.md", "review.diff"}
