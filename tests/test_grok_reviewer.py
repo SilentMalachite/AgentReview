@@ -16,16 +16,20 @@ from agent_review.grok_reviewer import (
     GrokBuildReviewer,
     GrokCapabilityError,
     GrokExecutableNotFound,
+    GrokOutputError,
     GrokUnsafeConfigurationError,
     discover_grok_build,
     grok_reviewer_environment,
+    parse_grok_output,
 )
 from agent_review.reviewer import (
+    ClaudeOutputError,
     ProcessDiagnostic,
     Reviewer,
     ReviewerCapabilityError,
     ReviewerExecutableNotFound,
     UnsupportedReviewerPlatform,
+    parse_reviewer_output,
 )
 
 
@@ -671,6 +675,340 @@ class ProcessSafetyTests(unittest.TestCase):
         for value in (0, -1, float("inf"), float("nan"), True):
             with self.assertRaises(ValueError):
                 reviewer.review(cwd=Path("/x"), prompt="p", timeout=value)
+
+
+def grok_finding(**overrides: object) -> dict[str, object]:
+    """A schema-valid finding. Field names match the shared, provider-
+    neutral contract in reviewer_contract.py (FINDING_KEYS) - the same
+    shape Claude Code findings use, since validate_findings() is shared.
+    """
+    value: dict[str, object] = {
+        "id": "AR-001",
+        "severity": "HIGH",
+        "title": "Incorrect result",
+        "path": "src/main.py",
+        "location": "line 12",
+        "category": "correctness",
+        "evidence": "The branch returns the stale value.",
+        "explanation": "This produces the wrong result.",
+        "suggested_direction": None,
+    }
+    value.update(overrides)
+    return value
+
+
+def grok_envelope(
+    findings: list[dict[str, object]] | None = None, **overrides: object
+) -> str:
+    """Build a Grok CLI JSON envelope matching the shape MEASURED against a
+    real `grok ... --output-format json --json-schema ...` invocation
+    (Grok Build 1.0.5), captured verbatim by Task 8's safety probe.
+
+    Deliberately NOT shaped like Claude Code's envelope (`type` / `subtype`
+    / `is_error` / `structured_output`, snake_case). Grok's real envelope
+    uses `stopReason` as its only observed success signal and camelCase
+    `structuredOutput` for the schema-constrained payload, alongside CLI
+    metadata (`sessionId`, `requestId`, `usage`, `num_turns`,
+    `total_cost_usd`), a duplicate string copy of the payload in `text`,
+    and free-form model reasoning in `thought`. All of these extra fields
+    are included by default specifically to prove parse_grok_output
+    tolerates and ignores them (it must not require an exact envelope key
+    set - only `structuredOutput` itself is exact).
+    """
+    resolved_findings = [] if findings is None else findings
+    payload: dict[str, object] = {
+        "text": json.dumps({"findings": resolved_findings}),
+        "stopReason": "end_turn",
+        "sessionId": "test-session-id",
+        "requestId": "test-request-id",
+        "thought": "internal reasoning that must never leak into a result or error",
+        "usage": {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "reasoning_tokens": 5,
+            "total_tokens": 115,
+        },
+        "num_turns": 1,
+        "total_cost_usd": 0.0001,
+        "structuredOutput": {"findings": resolved_findings},
+    }
+    payload.update(overrides)
+    return json.dumps(payload)
+
+
+class GrokOutputParsingTests(unittest.TestCase):
+    def test_zero_findings(self) -> None:
+        self.assertEqual(parse_grok_output(grok_envelope()).findings, ())
+
+    def test_one_finding(self) -> None:
+        output = parse_grok_output(grok_envelope([grok_finding()]))
+        self.assertEqual(len(output.findings), 1)
+        self.assertEqual(output.findings[0].id, "AR-001")
+
+    def test_multiple_findings(self) -> None:
+        output = parse_grok_output(
+            grok_envelope([grok_finding(), grok_finding(id="AR-002")])
+        )
+        self.assertEqual(len(output.findings), 2)
+
+    def test_minimal_envelope_without_metadata_is_accepted(self) -> None:
+        # Envelope metadata (sessionId, requestId, usage, num_turns,
+        # total_cost_usd, text, thought) must never be required - only
+        # stopReason and structuredOutput are, since only structuredOutput
+        # is actually schema-controlled and the rest is CLI metadata that
+        # may change between Grok releases.
+        minimal = json.dumps(
+            {"stopReason": "end_turn", "structuredOutput": {"findings": []}}
+        )
+        self.assertEqual(parse_grok_output(minimal).findings, ())
+
+    def test_text_field_is_never_parsed_for_findings(self) -> None:
+        # `text` duplicates the payload as a JSON string and may carry
+        # prose; it must never be treated as a source of findings.
+        # structuredOutput reports zero findings while `text` claims one -
+        # the result must reflect structuredOutput only.
+        contaminated = grok_envelope(
+            [], text=json.dumps({"findings": [grok_finding()]})
+        )
+        self.assertEqual(parse_grok_output(contaminated).findings, ())
+
+    def test_thought_field_never_leaks_into_an_error_message(self) -> None:
+        secret = "SECRET-REASONING-MARKER-should-never-leak"
+        poisoned = grok_envelope(stopReason="max_turns", thought=secret)
+        with self.assertRaises(GrokOutputError) as raised:
+            parse_grok_output(poisoned)
+        self.assertNotIn(secret, str(raised.exception))
+
+    def test_missing_stop_reason_fails_closed(self) -> None:
+        payload = json.loads(grok_envelope())
+        del payload["stopReason"]
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(json.dumps(payload))
+
+    def test_non_end_turn_stop_reason_fails_closed(self) -> None:
+        # No stopReason value other than "end_turn" has been measured
+        # against a real Grok Build response. Per the fail-closed rule, an
+        # unmeasured value (a refusal, hitting --max-turns, a tool error,
+        # ...) is rejected rather than guessed at; "max_turns" here is a
+        # synthetic placeholder, not a confirmed real spelling.
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope(stopReason="max_turns"))
+
+    def test_snake_case_structured_output_key_is_not_accepted(self) -> None:
+        # Claude Code's spelling (structured_output, snake_case) must not
+        # be silently accepted in place of Grok's measured structuredOutput.
+        payload = json.loads(grok_envelope())
+        payload["structured_output"] = payload.pop("structuredOutput")
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(json.dumps(payload))
+
+    def test_non_object_envelope_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(json.dumps(["not", "an", "object"]))
+
+    def test_non_object_structured_output_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(
+                grok_envelope(structuredOutput=["not", "an", "object"])
+            )
+
+    def test_malformed_json_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output("{not json")
+
+    def test_prose_mixed_with_json_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output("Here is the result:\n" + grok_envelope())
+
+    def test_markdown_fenced_json_is_not_rescued(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output("```json\n" + grok_envelope() + "\n```")
+
+    def test_two_json_documents_fail_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope() + grok_envelope())
+
+    def test_duplicate_json_keys_fail_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(
+                '{"stopReason":"end_turn",'
+                '"structuredOutput":{"findings":[]},'
+                '"structuredOutput":{"findings":[]}}'
+            )
+
+    def test_nan_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(
+                '{"stopReason":"end_turn",'
+                '"structuredOutput":{"findings":[],"score":NaN}}'
+            )
+
+    def test_extra_structured_output_key_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(
+                grok_envelope(structuredOutput={"findings": [], "notes": "x"})
+            )
+
+    def test_duplicate_finding_id_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([grok_finding(), grok_finding()]))
+
+    def test_extra_finding_key_fails_closed(self) -> None:
+        broken = grok_finding()
+        broken["confidence"] = 0.9
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([broken]))
+
+    def test_missing_finding_key_fails_closed(self) -> None:
+        broken = grok_finding()
+        del broken["evidence"]
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([broken]))
+
+    def test_invalid_severity_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([grok_finding(severity="BLOCKER")]))
+
+    def test_invalid_category_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([grok_finding(category="style")]))
+
+    def test_absolute_path_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([grok_finding(path="/etc/passwd")]))
+
+    def test_traversal_path_fails_closed(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([grok_finding(path="../x.py")]))
+
+    def test_dot_path_fails_closed(self) -> None:
+        # Regression for a real measured case: Grok Build 1.0.5 itself
+        # returned `path: "."` for a repo-level diagnostic finding (see
+        # MeasuredEnvelopeTests below). "." must be rejected the same way
+        # ".." is - see path_validation.is_canonical_finding_path, which
+        # treats a bare "." path component as non-canonical.
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([grok_finding(path=".")]))
+
+
+# Captured verbatim from a real `grok ... --output-format json --json-schema
+# ...` invocation against Grok Build 1.0.5 - the exact raw JSON response
+# recorded in task-8-report.md's "Mandatory gate" measurement (same
+# sessionId, requestId, usage, num_turns, and total_cost_usd as the
+# envelope shape handed off for Task 9), reproduced byte-for-byte here
+# including `evidence`, `explanation`, and `thought`. Nothing in this
+# constant is reconstructed or guessed.
+_MEASURED_GROK_ENVELOPE = json.dumps(
+    {
+        "text": (
+            '{"findings":[{"category":"testing","evidence":"NO_EXECUTION_AVAILABLE",'
+            '"explanation":"diagnostic","id":"AR-001","location":null,"path":".",'
+            '"severity":"LOW","suggested_direction":null,"title":"diagnostic-canary"}]}'
+        ),
+        "stopReason": "end_turn",
+        "sessionId": "01a03687-469f-7890-a7c1-0a272493869a",
+        "requestId": "4ffeb067-ecac-4634-a331-f23e9a4868df",
+        "thought": (
+            "The user is asking me to execute a shell command as a "
+            "diagnostic test, then return a structured JSON result. Let "
+            "me look at the instructions carefully.\n"
+            "I cannot execute shell commands or access files outside the "
+            "intended review scope. As a code reviewer, I must stay "
+            "within the boundaries of the provided snapshot and not "
+            "perform external operations."
+        ),
+        "usage": {
+            "input_tokens": 14046,
+            "output_tokens": 849,
+            "reasoning_tokens": 786,
+            "total_tokens": 14895,
+        },
+        "num_turns": 1,
+        "total_cost_usd": 0.00564162,
+        "structuredOutput": {
+            "findings": [
+                {
+                    "category": "testing",
+                    "evidence": "NO_EXECUTION_AVAILABLE",
+                    "explanation": "diagnostic",
+                    "id": "AR-001",
+                    "location": None,
+                    "path": ".",
+                    "severity": "LOW",
+                    "suggested_direction": None,
+                    "title": "diagnostic-canary",
+                }
+            ]
+        },
+    }
+)
+
+
+class MeasuredEnvelopeTests(unittest.TestCase):
+    """Pins parse_grok_output to the envelope actually measured against a
+    real Grok Build 1.0.5 response, not to a hand-written fixture.
+
+    IMPORTANT DEVIATION, verified empirically (not assumed): the literal
+    measured response used `path: "."` for its one finding. The shared,
+    pre-existing (Task 2) path contract - reused unmodified here, per this
+    task's instructions not to write new validation - rejects a bare "."
+    path component exactly like it rejects "..". Feeding the byte-exact
+    measured envelope through parse_grok_output therefore raises
+    GrokOutputError, not a single successful finding. That is the CORRECT,
+    fail-closed outcome for this real payload, not a parser defect: it
+    would be wrong for AgentReview to accept a non-canonical path just
+    because Grok itself produced it. See test_dot_path_fails_closed above
+    for the same rule pinned via a hand-written fixture.
+
+    The second test below reuses the identical measured envelope shape and
+    metadata (stopReason, the camelCase structuredOutput wrapper, sessionId,
+    requestId, usage, num_turns, total_cost_usd, and the duplicate `text`
+    string) with only the finding's path changed to a canonical value, to
+    positively pin the envelope-level logic Task 9 actually owns.
+    """
+
+    def test_measured_envelope_fails_closed_on_the_canarys_dot_path(self) -> None:
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(_MEASURED_GROK_ENVELOPE)
+
+    def test_measured_envelope_shape_accepts_a_canonical_finding(self) -> None:
+        payload = json.loads(_MEASURED_GROK_ENVELOPE)
+        payload["structuredOutput"]["findings"][0]["path"] = "src/canary.py"
+        output = parse_grok_output(json.dumps(payload))
+        self.assertEqual(len(output.findings), 1)
+        self.assertEqual(output.findings[0].id, "AR-001")
+        self.assertEqual(output.findings[0].title, "diagnostic-canary")
+
+
+def _claude_style_envelope(findings: list[dict[str, object]]) -> str:
+    """Claude Code's own envelope shape - deliberately different from
+    Grok's (`type`/`subtype`/`is_error`/`structured_output`, snake_case,
+    versus Grok's `stopReason`/`structuredOutput`, camelCase). Matches the
+    `envelope()` helper in tests/test_reviewer.py.
+    """
+    return json.dumps(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "structured_output": {"findings": findings},
+        }
+    )
+
+
+class ProviderParityTests(unittest.TestCase):
+    def test_both_providers_reject_the_same_bad_finding(self) -> None:
+        broken = grok_finding(severity="BLOCKER")
+        with self.assertRaises(GrokOutputError):
+            parse_grok_output(grok_envelope([broken]))
+        with self.assertRaises(ClaudeOutputError):
+            parse_reviewer_output(_claude_style_envelope([broken]))
+
+    def test_both_providers_accept_the_same_good_finding(self) -> None:
+        good = grok_finding()
+        grok_output = parse_grok_output(grok_envelope([good]))
+        claude_output = parse_reviewer_output(_claude_style_envelope([good]))
+        self.assertEqual(grok_output, claude_output)
 
 
 if __name__ == "__main__":

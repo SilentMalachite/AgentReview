@@ -29,6 +29,7 @@ from agent_review.reviewer_contract import (
     strict_json_loads,
     strict_utf8_decode,
     strict_utf8_encode,
+    validate_findings,
 )
 from agent_review.models import ReviewerOutput
 from agent_review.prompt import reviewer_output_schema
@@ -581,5 +582,57 @@ class GrokBuildReviewer:
 
 
 def parse_grok_output(stdout: str) -> ReviewerOutput:
-    """Stub. Task 9 implements the real Grok output envelope parser."""
-    raise GrokOutputError("Grok Build envelope parsing is not implemented yet")
+    """Validate the Grok CLI envelope, then validate findings neutrally.
+
+    The envelope shape enforced here is the one actually measured against a
+    real `grok ... --output-format json --json-schema ...` invocation
+    (Grok Build 1.0.5), captured verbatim by Task 8's safety probe. It is
+    NOT shaped like Claude Code's envelope, and the differences are
+    deliberate:
+
+      - Success signal: Grok's envelope carries no `is_error` or `subtype`
+        field at all. The only observed field that distinguishes a
+        completed, non-erroring turn is `stopReason`, and the only value
+        ever measured is `"end_turn"`. No other `stopReason` value (a
+        refusal, hitting `--max-turns`, a tool error, ...) has been
+        observed, so rather than enumerate failure values this function
+        requires the one known-good value and rejects every other value,
+        including its absence. That is the fail-closed choice: guessing at
+        unmeasured failure spellings risks missing one and treating an
+        actual failure as success.
+      - Findings source: the envelope also carries a top-level `text` field
+        that duplicates the same payload as a JSON string. It is never
+        parsed here - only `structuredOutput` (the field the CLI's
+        `--json-schema` argument actually constrains) is used. Parsing
+        `text` instead would mean re-parsing a string that may carry
+        prose, and would defeat the schema guarantee entirely.
+      - Key casing: the findings live under `structuredOutput` (camelCase),
+        not `structured_output` (Claude Code's spelling). Using the wrong
+        casing would silently find nothing and fail closed for the wrong
+        reason, so the exact measured casing is used.
+      - Envelope key set: metadata fields (`sessionId`, `requestId`,
+        `usage`, `num_turns`, `total_cost_usd`, and `thought`) are NOT
+        required to form an exact set - they are CLI metadata that may
+        change across Grok releases. Only `structuredOutput` itself is
+        required to contain exactly `{"findings"}`, since that part is
+        schema-controlled the same way Claude Code's is.
+      - `thought` (model reasoning prose) is never read here, is never
+        included in any error message, and never influences parsing.
+    """
+    json_valid, envelope = strict_json_loads(stdout)
+    if not json_valid:
+        raise GrokOutputError("Grok Build stdout was not valid unambiguous JSON")
+    if type(envelope) is not dict:
+        raise GrokOutputError("Grok Build output envelope must be an object")
+    if envelope.get("stopReason") != "end_turn":
+        raise GrokOutputError("Grok Build output stopReason was not end_turn")
+    structured = envelope.get("structuredOutput")
+    if type(structured) is not dict:
+        raise GrokOutputError("Grok Build structuredOutput must be an object")
+    if set(structured) != {"findings"}:
+        raise GrokOutputError(
+            "Grok Build structuredOutput must contain only findings"
+        )
+    return ReviewerOutput(
+        findings=validate_findings(structured["findings"], error=GrokOutputError)
+    )
