@@ -140,6 +140,14 @@ AgentReview MUST:
 
 If safe read-only execution cannot be established, stop with a clear error rather than weakening the safety model silently.
 
+"Clear" is bounded by secret hygiene: a reviewer exception's own message is never printed,
+because it may quote a configuration key, a flag name, or probe output. Instead, name which step
+refused through the content-free `reason=` slug, so that a CLI too old to prove the safety
+contract stays distinguishable from a snapshot carrying configuration that survived isolation.
+Content-free means content-free — a slug is drawn from a fixed vocabulary AgentReview writes
+itself and re-validates before printing, and never carries file contents, paths, entry counts,
+or reviewer output. See `SPEC.md` §9.
+
 ## Git Rules
 
 Before invoking the reviewer:

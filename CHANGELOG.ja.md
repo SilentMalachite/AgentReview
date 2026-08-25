@@ -164,4 +164,6 @@ AgentReview の主要な変更を記録します。
   の扱いを両経路で一本化し、渡し忘れの余地があった内部フラグを削除したうえで、marker が
   ディレクトリの存在のみを記録し内容は記録しない意味論を docstring に明記した (`3d8530d`)
 
+[Unreleased]: https://github.com/SilentMalachite/AgentReview/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.2.0
 [0.1.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.1.0
