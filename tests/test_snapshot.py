@@ -2844,5 +2844,33 @@ class WorktreeFingerprintTests(unittest.TestCase):
         self.assertNotIn("outside untracked", str(raised.exception))
 
 
+class GrokExecutionConfigExclusionTests(unittest.TestCase):
+    def test_grok_directory_is_execution_config(self) -> None:
+        from agent_review.snapshot import EXECUTION_CONFIG_DIRS
+
+        self.assertIn(".grok", EXECUTION_CONFIG_DIRS)
+
+    def test_cursor_directory_is_execution_config(self) -> None:
+        from agent_review.snapshot import EXECUTION_CONFIG_DIRS
+
+        self.assertIn(".cursor", EXECUTION_CONFIG_DIRS)
+
+    def test_existing_execution_config_dirs_are_preserved(self) -> None:
+        from agent_review.snapshot import EXECUTION_CONFIG_DIRS
+
+        self.assertTrue(
+            {".claude", ".codex", ".agents"}.issubset(EXECUTION_CONFIG_DIRS)
+        )
+
+    def test_existing_project_instruction_files_are_preserved(self) -> None:
+        from agent_review.snapshot import PROJECT_INSTRUCTION_FILES
+
+        self.assertTrue(
+            {"agents.md", "claude.md", "claude.local.md"}.issubset(
+                PROJECT_INSTRUCTION_FILES
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
