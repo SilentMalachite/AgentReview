@@ -102,12 +102,32 @@ GROK_FORBIDDEN_FLAGS = frozenset(
     }
 )
 
-# Grok has no --setting-sources equivalent. HOME-scope isolation is proven,
-# not assumed: every one of these `grok inspect --json` fields must (a)
-# actually be present in the report and (b) be an empty array under the
-# isolated HOME, as observed from the neutral working directory `_run_probe`
-# uses for this probe (`cwd=Path(os.path.abspath(os.sep))`, i.e. `/`). A
-# field that cannot be resolved at all (missing top-level key, or a
+# Grok has no --setting-sources equivalent. Isolation is proven, not assumed,
+# at TWO vantage points, both using this same field list and both enforced
+# by `_require_isolated_configuration`: every one of these `grok inspect
+# --json` fields must (a) actually be present in the report and (b) be an
+# empty array.
+#
+#   - HOME scope: probed once by discover_grok_build(), from the neutral
+#     working directory `_run_probe` defaults to (`cwd=
+#     Path(os.path.abspath(os.sep))`, i.e. `/`), under the isolated HOME
+#     that a real review would also use.
+#   - Project scope: probed a second time at the start of every
+#     `GrokBuildReviewer.review()` call, under the SAME isolated home /
+#     grok_home the real invocation goes on to use, but with `cwd` set to
+#     the snapshot root instead of `/` - the actual working directory the
+#     review itself runs with. This closes the gap the HOME-scope probe
+#     alone left open: that project-scope isolation used to rest only on
+#     the snapshot's own filename-based execution-config and
+#     project-instruction-file exclusions (agent_review/snapshot.py), with
+#     nothing re-checking the CLI's own view from inside the snapshot. It
+#     runs before the review's prompt file is staged and before the model
+#     is invoked, so a poisoned snapshot is refused before any prompt
+#     touches disk and before any API quota is spent. See the probe call
+#     near the top of `review()` and `_require_isolated_configuration`'s
+#     docstring.
+#
+# A field that cannot be resolved at all (missing top-level key, or a
 # missing/non-object intermediate for a dotted path) is NOT treated as
 # "proven empty" - it fails closed too (see _resolve_path /
 # _require_isolated_configuration). Silently skipping an unresolved field
@@ -116,16 +136,11 @@ GROK_FORBIDDEN_FLAGS = frozenset(
 # a real leak through undetected; that gap is now closed structurally, not
 # just by getting today's key names right.
 #
-# What this does NOT prove: project-scope isolation. The actual review runs
-# with cwd set to the snapshot root (GrokBuildReviewer.review(), not `/`),
-# and this probe never re-runs from that vantage point, so project-scope
-# isolation rests on the snapshot's own execution-config and
-# project-instruction-file exclusions (agent_review/snapshot.py), not on a
-# proof from this preflight. Re-running this probe with the snapshot as the
-# working directory would extend the proof to project scope; it is
-# deliberately left as follow-up (it adds a subprocess call inside the
-# review path and interacts with snapshot read-only lock ordering) rather
-# than done here.
+# What neither probe proves: anything Grok reads that this `inspect --json`
+# report does not reflect in one of the fields listed below, and anything
+# that changes between the moment a probe runs and the moment the real
+# invocation starts (both probes are point-in-time checks, not continuous
+# monitoring).
 #
 # Measured against the real `grok inspect --json` (Grok Build 1.0.5), with
 # HOME redirected to a fresh empty directory and GROK_HOME pinned to the
@@ -259,8 +274,16 @@ def _probe(
     error_type: type[ReviewerError],
     home: str,
     grok_home: str,
+    cwd: Path | None = None,
 ) -> str:
-    """Run one Grok probe under the isolated environment, failing closed."""
+    """Run one Grok probe under the isolated environment, failing closed.
+
+    ``cwd`` defaults to ``None``, which makes ``_run_probe`` use its own
+    default (``/``, a neutral vantage point with no project-scope
+    configuration to discover). Passing a real directory - the snapshot
+    root - lets the same probe logic be reused from the project-scope
+    vantage point too; see the call in ``GrokBuildReviewer.review()``.
+    """
     result = _run_probe(
         [str(executable), *arguments],
         timeout=timeout,
@@ -269,6 +292,7 @@ def _probe(
         provider=PROVIDER,
         env=grok_reviewer_environment(home=home, grok_home=grok_home),
         interrupt_type=GrokInterruptedError,
+        cwd=cwd,
     )
     return result.stdout
 
@@ -395,44 +419,58 @@ def _resolve_path(report: dict[str, object], path: str) -> object:
     return value
 
 
-def _require_isolated_configuration(inspect_text: str) -> None:
-    """Prove, content-free, that no external HOME-scope config survived isolation.
+def _require_isolated_configuration(inspect_text: str, *, scope: str = "home") -> None:
+    """Prove, content-free, that no external configuration survived isolation.
 
-    This is called on a `grok inspect --json` report captured from a neutral
-    working directory (`/`, not the snapshot root - see the `_MUST_BE_EMPTY`
-    comment above), so it proves the isolated-HOME collections are empty as
-    observed from that neutral vantage point. It does not, by itself, prove
-    project-scope isolation: that a review run from inside a real snapshot
-    directory would also see nothing project-specific. Project-scope
-    isolation is enforced separately, by the snapshot's execution-config and
-    project-instruction-file exclusions (agent_review/snapshot.py), not by
-    this function. Proving project scope directly would mean re-running this
-    same probe with the snapshot as the working directory; that is
-    deliberately left as follow-up work, not attempted here.
+    Called from two vantage points, both validated by this same function and
+    the same `_MUST_BE_EMPTY` field set - only the wording of a failure
+    message differs, never the check itself:
+
+      - HOME scope (``scope="home"``, the default): called once from
+        discover_grok_build(), on a `grok inspect --json` report captured
+        from the neutral working directory `_run_probe` defaults to (`/`,
+        not any snapshot).
+      - Project scope (``scope="project"``): called once at the start of
+        every `GrokBuildReviewer.review()`, on a report captured with the
+        snapshot root itself as the working directory - the same `cwd` the
+        real review invocation goes on to use. This is what proves the code
+        under review cannot smuggle in project-local Grok configuration (an
+        `AGENTS.md`, a `.claude/CLAUDE.md`, etc.) that the snapshot's
+        filename-based exclusion lists (agent_review/snapshot.py) might
+        miss or ever fall behind on. See the probe call near the top of
+        `review()` for why it runs before the prompt file is staged and
+        before any model invocation.
+
+    `scope` is folded into the raised error message only so an operator can
+    tell which of the two probes failed; it never changes which fields are
+    required, what counts as empty, or the fail-closed-on-unresolvable-field
+    behavior below.
     """
     json_valid, report = strict_json_loads(inspect_text)
     if not json_valid or type(report) is not dict:
         raise GrokUnsafeConfigurationError(
-            "Grok Build configuration report was not valid unambiguous JSON"
+            f"Grok Build {scope}-scope configuration report was not valid "
+            "unambiguous JSON"
         )
     active: list[str] = []
     for path in _MUST_BE_EMPTY:
         value = _resolve_path(report, path)
         if value is _MISSING:
             raise GrokUnsafeConfigurationError(
-                f"Grok Build configuration report field {path} was required "
-                "to prove isolation but was absent"
+                f"Grok Build {scope}-scope configuration report field {path} "
+                "was required to prove isolation but was absent"
             )
         if type(value) is not list:
             raise GrokUnsafeConfigurationError(
-                f"Grok Build configuration report field {path} was not an array"
+                f"Grok Build {scope}-scope configuration report field {path} "
+                "was not an array"
             )
         if value:
             active.append(f"{path}={len(value)}")
     if active:
         raise GrokUnsafeConfigurationError(
-            "Grok Build discovered external configuration that cannot be "
-            "neutralized: " + ", ".join(sorted(active))
+            f"Grok Build {scope}-scope discovered external configuration "
+            "that cannot be neutralized: " + ", ".join(sorted(active))
         )
 
 
@@ -504,6 +542,17 @@ def build_grok_command(
     ]
 
 
+# Bounded separately from the caller's review timeout: the project-scope
+# probe is a fixed, cheap `grok inspect --json` call, not part of the actual
+# review turn budget, so it should never be able to consume (or be starved
+# by) whatever timeout the caller passed for the real invocation. 10.0
+# mirrors discover_grok_build()'s own probe default (`timeout: float =
+# 10.0`), which is the existing reference point for "how long should one
+# `grok inspect --json` probe be allowed to take" - not a new, independently
+# chosen number.
+_PROJECT_SCOPE_PROBE_TIMEOUT = 10.0
+
+
 class GrokBuildReviewer:
     name = "Grok Build"
 
@@ -534,6 +583,53 @@ class GrokBuildReviewer:
 
         try:
             with _isolated_home() as home:
+                # Project-scope isolation probe. discover_grok_build() only
+                # ever proves HOME-scope isolation, from the neutral working
+                # directory `/` (see the `_MUST_BE_EMPTY` comment above) -
+                # it never sees the snapshot, because discovery runs before
+                # a snapshot exists (agent_review/workflow.py:
+                # discover_reviewer() at line 288, materialize_snapshot() at
+                # 303). This is the second, project-scope probe: it reruns
+                # the exact same `grok inspect --json` check, under the same
+                # isolated `home` / `self._grok_home` the real invocation
+                # below will use, but with `cwd` set to the snapshot root
+                # instead of `/`. That proves project-scope isolation from
+                # the actual vantage point a review runs from, rather than
+                # resting solely on the snapshot's own filename-based
+                # execution-config and project-instruction-file exclusions
+                # (agent_review/snapshot.py).
+                #
+                # Placed here, before the prompt file is staged and before
+                # `_invoke()`, for two reasons: (1) a compromised snapshot
+                # must be refused before any prompt is ever written to
+                # disk, and (2) it must be refused before the model is
+                # invoked at all, so no API quota is spent on a poisoned
+                # run.
+                project_inspect_text = _probe(
+                    self._executable,
+                    ["inspect", "--json"],
+                    timeout=_positive_timeout(_PROJECT_SCOPE_PROBE_TIMEOUT),
+                    stage="project-scope configuration isolation check",
+                    error_type=GrokUnsafeConfigurationError,
+                    home=home,
+                    grok_home=self._grok_home,
+                    cwd=Path(cwd),
+                )
+                try:
+                    _require_isolated_configuration(
+                        project_inspect_text, scope="project"
+                    )
+                except GrokUnsafeConfigurationError:
+                    # Same in-memory scrub as the GrokInvocationError branch
+                    # below: the prompt was never written to disk on this
+                    # path (we are still before `prompt_path` is created),
+                    # but this frame's copies are cleared anyway rather than
+                    # left live in the traceback attached to the raised
+                    # exception.
+                    prompt = ""
+                    prompt_bytes = b""
+                    raise
+
                 prompt_path = Path(home) / "review-prompt.txt"
                 write_failed = False
                 try:

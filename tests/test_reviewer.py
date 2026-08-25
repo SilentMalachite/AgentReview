@@ -1477,6 +1477,82 @@ class ProbeParameterizationTests(unittest.TestCase):
         self.assertIsNone(signature.parameters["env"].default)
         self.assertIsNone(signature.parameters["interrupt_type"].default)
 
+    def test_default_cwd_is_unchanged(self) -> None:
+        # The `cwd` parameter is new (added for the Grok project-scope
+        # isolation probe); its default must remain `None`, which
+        # `_run_probe` resolves to `Path(os.path.abspath(os.sep))` - the
+        # same neutral vantage point every existing call site already used.
+        import inspect
+
+        from agent_review.reviewer import _run_probe
+
+        signature = inspect.signature(_run_probe)
+        self.assertIsNone(signature.parameters["cwd"].default)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX-only reviewer backend")
+    def test_explicit_cwd_overrides_the_default(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "pwd-probe"
+            script.write_text(
+                "#!/usr/bin/env python3\nimport os\nprint(os.getcwd())\n"
+            )
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+            result = _run_probe(
+                [str(script)],
+                timeout=10.0,
+                stage="probe",
+                error_type=ClaudeCapabilityError,
+                env={"PATH": os.environ.get("PATH", "")},
+                cwd=Path(directory),
+            )
+        self.assertEqual(
+            Path(result.stdout.strip()).resolve(), Path(directory).resolve()
+        )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX-only reviewer backend")
+    def test_discover_claude_code_probes_still_default_to_root(self) -> None:
+        # Regression: adding the `cwd` parameter to `_run_probe` must not
+        # change any of discover_claude_code()'s three existing call sites
+        # (version check, help check, authentication check). None of them
+        # pass `cwd`, so all three must still run from `/`, exactly as
+        # before this change - byte-for-byte unaffected.
+        captured_cwds: list[object] = []
+        real_popen = subprocess.Popen
+
+        def capturing_popen(*args: object, **kwargs: object):
+            captured_cwds.append(kwargs.get("cwd"))
+            return real_popen(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "claude"
+            source = (
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                'if sys.argv[1:] == ["--version"]:\n'
+                '    print("2.4.1")\n'
+                "    raise SystemExit(0)\n"
+                'if sys.argv[1:] == ["--help"]:\n'
+                f"    print({' '.join(REQUIRED_FLAGS)!r})\n"
+                "    raise SystemExit(0)\n"
+                'if sys.argv[1:] == ["auth", "status", "--json"]:\n'
+                "    print('{\"loggedIn\":true}')\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(99)\n"
+            )
+            script.write_text(source)
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+            with mock.patch(
+                "agent_review.reviewer.subprocess.Popen",
+                side_effect=capturing_popen,
+            ):
+                discover_claude_code(str(script), timeout=2)
+
+        self.assertEqual(len(captured_cwds), 3)
+        for cwd in captured_cwds:
+            self.assertEqual(
+                Path(cwd).resolve(), Path(os.path.abspath(os.sep)).resolve()
+            )
+
     def test_explicit_env_replaces_the_claude_environment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "printenv-probe"

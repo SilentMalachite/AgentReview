@@ -274,6 +274,7 @@ def _run_probe(
     provider: str = "Claude Code",
     env: dict[str, str] | None = None,
     interrupt_type: type[ReviewerError] | None = None,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     timed_out = False
     interrupted = False
@@ -282,7 +283,7 @@ def _run_probe(
     try:
         process = subprocess.Popen(
             command,
-            cwd=Path(os.path.abspath(os.sep)),
+            cwd=(cwd if cwd is not None else Path(os.path.abspath(os.sep))),
             env=(env if env is not None else _reviewer_environment()),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

@@ -602,8 +602,26 @@ class GuardTextTests(unittest.TestCase):
 
 
 def write_raw_fake_grok(root: Path, *, body: str) -> Path:
+    """Write a fake `grok` for ProcessSafetyTests.
+
+    `GrokBuildReviewer.review()` now makes two subprocess calls: the
+    project-scope isolation probe (`inspect --json`) first, then the real
+    review invocation. Every test below exercises how `review()` reacts to
+    a misbehaving REVIEW INVOCATION (a timeout, a nonzero exit, invalid
+    UTF-8 stdout, ...) - not to a misbehaving probe - so this fake answers
+    `inspect --json` safely and deterministically (the same isolated report
+    `ISOLATED_INSPECT` uses) before ever reaching `body`, which then runs
+    for the real invocation exactly as it did when `review()` made only one
+    subprocess call.
+    """
     executable = root / "grok-raw"
-    executable.write_text("#!/usr/bin/env python3\n" + body)
+    preamble = (
+        "import sys\n"
+        "if sys.argv[1:] == ['inspect', '--json']:\n"
+        f"    print({ISOLATED_INSPECT!r})\n"
+        "    raise SystemExit(0)\n"
+    )
+    executable.write_text("#!/usr/bin/env python3\n" + preamble + body)
     executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
     return executable
 
@@ -821,6 +839,199 @@ class ProcessSafetyTests(unittest.TestCase):
         self.assertNotIn(secret_path, message)
         self.assertNotIn(secret_strerror, message)
         self.assertNotIn("Directory not empty", message)
+
+
+def write_vantage_aware_fake_grok(
+    root: Path,
+    *,
+    snapshot_dir: str,
+    leaked_inspect_stdout: str,
+    invoked_marker: Path,
+    version_stdout: str = "grok 1.0.5 (abcdef) [stable]",
+    help_flags: tuple[str, ...] = GROK_REQUIRED_CAPABILITIES,
+    models_stdout: str = "You are logged in with grok.com.\n  * grok-4.6",
+) -> Path:
+    """A fake `grok` whose `inspect --json` answer depends on its cwd.
+
+    From any working directory other than `snapshot_dir` - e.g. `/`, the
+    vantage point discover_grok_build()'s HOME-scope probe uses - it reports
+    the fully isolated `ISOLATED_INSPECT`. From `snapshot_dir` itself - the
+    vantage point GrokBuildReviewer.review()'s project-scope probe uses - it
+    reports `leaked_inspect_stdout` instead. This is what proves the two
+    probes are genuinely checking different vantage points with the same
+    binary, not just always agreeing.
+
+    It still answers `--version`, `--help`, and `models` unconditionally (so
+    discover_grok_build() can succeed against it), and records to
+    `invoked_marker` if it is ever asked to do anything other than these
+    four known safety-probe invocations - i.e. if the real review invocation
+    (the model call) ever actually runs.
+    """
+    script = root / "grok"
+    help_text = " ".join(help_flags)
+    source = f"""#!/usr/bin/env python3
+import os
+import sys
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print({version_stdout!r})
+    raise SystemExit(0)
+if argv == ["--help"]:
+    print({help_text!r})
+    raise SystemExit(0)
+if argv == ["models"]:
+    sys.stdout.write({models_stdout!r})
+    raise SystemExit(0)
+if argv == ["inspect", "--json"]:
+    if os.path.realpath(os.getcwd()) == os.path.realpath({snapshot_dir!r}):
+        print({leaked_inspect_stdout!r})
+    else:
+        print({ISOLATED_INSPECT!r})
+    raise SystemExit(0)
+with open({str(invoked_marker)!r}, "w") as fh:
+    fh.write("invoked")
+raise SystemExit(1)
+"""
+    script.write_text(source)
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return script
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX-only reviewer backend")
+class ProjectScopeIsolationTests(unittest.TestCase):
+    """GrokBuildReviewer.review() re-runs the isolation probe from the
+    snapshot itself, closing the gap discover_grok_build() leaves: its own
+    HOME-scope probe never sees the snapshot, because discovery runs before
+    any snapshot exists (agent_review/workflow.py: discover_reviewer() at
+    line 288, materialize_snapshot() at 303).
+    """
+
+    def test_leaked_project_instructions_at_snapshot_vantage_fails_closed(
+        self,
+    ) -> None:
+        # The measured real threat (see grok_reviewer.py's _MUST_BE_EMPTY
+        # comment, and the module docstring for AgentReview's project-scope
+        # probe): a planted AGENTS.md / .claude/CLAUDE.md surfaces here as a
+        # non-empty projectInstructions array.
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir, tempfile.TemporaryDirectory() as grok_home:
+            invoked_marker = Path(scratch) / "invoked.marker"
+            leaked = base_inspect(
+                projectInstructions=[{"path": "AGENTS.md"}]
+            )
+            executable = write_vantage_aware_fake_grok(
+                Path(scratch),
+                snapshot_dir=snapshot_dir,
+                leaked_inspect_stdout=leaked,
+                invoked_marker=invoked_marker,
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=grok_home
+            )
+            with self.assertRaises(GrokUnsafeConfigurationError):
+                reviewer.review(
+                    cwd=Path(snapshot_dir), prompt="review this", timeout=10.0
+                )
+            self.assertFalse(
+                invoked_marker.exists(),
+                "the real review invocation ran despite the project-scope "
+                "probe discovering leaked configuration at the snapshot - "
+                "refusal must happen before any model invocation",
+            )
+
+    def test_discovery_vantage_stays_clean_while_project_vantage_leaks(
+        self,
+    ) -> None:
+        # Proves the two probes genuinely observe different vantage points,
+        # using the identical fake binary: discover_grok_build() (vantage
+        # `/`) succeeds first, then review() (vantage = the snapshot root)
+        # refuses the very same executable, because its project-scope probe
+        # sees leaked projectInstructions there that the HOME-scope probe
+        # never could.
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir, tempfile.TemporaryDirectory() as grok_home:
+            invoked_marker = Path(scratch) / "invoked.marker"
+            leaked = base_inspect(
+                projectInstructions=[{"path": "AGENTS.md"}]
+            )
+            executable = write_vantage_aware_fake_grok(
+                Path(scratch),
+                snapshot_dir=snapshot_dir,
+                leaked_inspect_stdout=leaked,
+                invoked_marker=invoked_marker,
+            )
+            with (
+                mock.patch(
+                    "agent_review.grok_reviewer.shutil.which",
+                    return_value=str(executable),
+                ),
+                mock.patch(
+                    "agent_review.grok_reviewer.default_grok_home",
+                    return_value=grok_home,
+                ),
+            ):
+                reviewer = discover_grok_build()
+
+            with self.assertRaises(GrokUnsafeConfigurationError):
+                reviewer.review(
+                    cwd=Path(snapshot_dir), prompt="review this", timeout=10.0
+                )
+            self.assertFalse(invoked_marker.exists())
+
+    def test_probe_runs_with_snapshot_root_as_cwd_not_root(self) -> None:
+        # Assert the actual `cwd=` kwarg the probe's subprocess.Popen call
+        # receives is the snapshot root, not `/` (discover_grok_build()'s
+        # vantage point). Uses `write_raw_fake_grok`, whose `inspect --json`
+        # preamble always succeeds; the fallthrough body (a bare successful
+        # exit with no stdout) then makes the real invocation fail with
+        # GrokOutputError so the test only needs to assert on the captured
+        # cwd values, not on a full successful review.
+        captured_cwds: list[object] = []
+        real_popen = real_subprocess.Popen
+
+        def capturing_popen(*args: object, **kwargs: object):
+            captured_cwds.append(kwargs.get("cwd"))
+            return real_popen(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir:
+            executable = write_raw_fake_grok(
+                Path(scratch), body="raise SystemExit(0)\n"
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            with mock.patch(
+                "agent_review.reviewer.subprocess.Popen",
+                side_effect=capturing_popen,
+            ):
+                with self.assertRaises(GrokOutputError):
+                    reviewer.review(
+                        cwd=Path(snapshot_dir), prompt="review", timeout=10.0
+                    )
+
+        self.assertGreaterEqual(len(captured_cwds), 1)
+        probe_cwd = Path(captured_cwds[0]).resolve()
+        self.assertEqual(probe_cwd, Path(snapshot_dir).resolve())
+        self.assertNotEqual(probe_cwd, Path(os.path.abspath(os.sep)).resolve())
+
+    def test_isolated_configuration_at_the_snapshot_is_accepted(self) -> None:
+        # Regression / control: a genuinely clean snapshot vantage point
+        # (ISOLATED_INSPECT at every cwd) must not be refused by the new
+        # probe - it must reach and succeed at the real invocation.
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir:
+            invocation_source = (
+                "import sys\n"
+                f"sys.stdout.write({grok_envelope()!r})\n"
+                "raise SystemExit(0)\n"
+            )
+            executable = write_raw_fake_grok(
+                Path(scratch), body=invocation_source
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            output = reviewer.review(
+                cwd=Path(snapshot_dir), prompt="review", timeout=10.0
+            )
+        self.assertEqual(output.findings, ())
 
 
 def grok_finding(**overrides: object) -> dict[str, object]:
