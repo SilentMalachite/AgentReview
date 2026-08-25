@@ -2871,6 +2871,39 @@ class GrokExecutionConfigExclusionTests(unittest.TestCase):
             )
         )
 
+    def test_grok_and_cursor_paths_are_dropped_at_any_depth(self) -> None:
+        from agent_review import snapshot
+        from agent_review.git_context import ReviewScope
+
+        scope = ReviewScope(
+            root=Path("/repo"),
+            kind="working_tree",
+            label="working-tree:HEAD",
+            snapshot_revision="a" * 40,
+            changed_paths=(
+                ".grok/sandbox.toml",
+                "sub/.grok/config.toml",
+                ".cursor/settings.json",
+                "src/app.py",
+            ),
+            paths=(),
+            range_spec="HEAD",
+            diff_revision="a" * 40,
+        )
+
+        result = snapshot.filter_sensitive_review_paths(scope, ())
+
+        self.assertEqual(result.diff_paths, ("src/app.py",))
+        self.assertEqual(result.skipped_execution_config_count, 3)
+        self.assertEqual(
+            tuple((item.path, item.reason) for item in result.dropped),
+            (
+                (".grok/sandbox.toml", "execution-config"),
+                ("sub/.grok/config.toml", "execution-config"),
+                (".cursor/settings.json", "execution-config"),
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
