@@ -8,7 +8,6 @@ import shutil
 import tempfile
 
 from agent_review.reviewer import (
-    ProcessDiagnostic,
     ReviewerAuthenticationError,
     ReviewerCapabilityError,
     ReviewerError,
@@ -67,25 +66,52 @@ GROK_FORBIDDEN_FLAGS = frozenset(
 )
 
 # Grok has no --setting-sources equivalent. Isolation is proven, not assumed:
-# these `grok inspect --json` fields must be empty under the isolated HOME.
+# every one of these `grok inspect --json` fields must (a) actually be
+# present in the report and (b) be an empty array under the isolated HOME.
+# A field that cannot be resolved at all (missing top-level key, or a
+# missing/non-object intermediate for a dotted path) is NOT treated as
+# "proven empty" - it fails closed too (see _resolve_path /
+# _require_isolated_configuration). Silently skipping an unresolved field
+# used to be exactly how a renamed or misspelled key name (e.g. this
+# constant's own earlier "mcp_servers" vs the real "mcpServers") could pass
+# a real leak through undetected; that gap is now closed structurally, not
+# just by getting today's key names right.
 #
-# Measured against the real `grok inspect --json` (Grok Build 1.0.5) output,
-# not the human-readable `grok inspect` text the brief's key names were
-# guessed from:
-#   - top-level keys are camelCase: "mcpServers", not "mcp_servers".
-#   - there is no top-level "sources" key. The human-readable output's
-#     "Permissions -> Source: (none)" line is the nested JSON field
-#     `permissions.sources`, which stays empty in the isolated environment.
-#     (`configSources.layers` was considered and rejected: it always contains
-#     the GROK_HOME-pinned `~/.grok/config.toml` user layer, so requiring it
-#     empty would make the preflight fail on every genuinely isolated run.)
-# Dotted entries are resolved as a nested-dict path; a missing intermediate
-# key or dict is treated the same as an absent field (skipped, not an error).
+# Measured against the real `grok inspect --json` (Grok Build 1.0.5), with
+# HOME redirected to a fresh empty directory and GROK_HOME pinned to the
+# real ~/.grok (the combination that keeps authentication working):
+#   hooks=0  plugins=0  marketplaces=0  mcpServers=0  lspServers=0
+#   projectInstructions=0  permissions.sources=0
+#
+#   - Top-level keys are camelCase: "mcpServers", not "mcp_servers".
+#   - "permissions.sources" is a nested field; there is no top-level
+#     "sources" key. It is the JSON form of the human-readable
+#     "Permissions -> Source:" line.
+#   - "projectInstructions" is the most important entry here: it is the
+#     surface that carries the user's global ~/.claude/CLAUDE.md and
+#     ~/.claude/rules/*.md files into the reviewer's context. Bare (no
+#     isolation) it held 10 entries; isolated, 0. This is the primary thing
+#     HOME isolation exists to stop, so the preflight must actually check it.
+#   - "lspServers" is a second real threat surface (a configured language
+#     server is an arbitrary external command); measured 0 under isolation.
+#   - "skills" and "agents" are deliberately EXCLUDED from this list:
+#     measured 22 and 3 respectively under a correctly isolated run, because
+#     they are Grok-bundled (vendor-shipped, loaded from GROK_HOME's own
+#     `bundled/` directory), not sourced from the machine or from the code
+#     under review. Requiring them empty would make this preflight fail
+#     permanently on every correct run.
+#   - "configSources.layers" is deliberately EXCLUDED: pinning GROK_HOME to
+#     the real Grok home (required to keep authentication working) always
+#     populates it with one entry, the user's own config.toml layer.
+#     Requiring it empty would also make this preflight fail permanently on
+#     every correct run.
 _MUST_BE_EMPTY = (
     "hooks",
     "plugins",
     "marketplaces",
     "mcpServers",
+    "lspServers",
+    "projectInstructions",
     "permissions.sources",
 )
 
@@ -279,17 +305,24 @@ def discover_grok_build(
     return GrokBuildReviewer(executable_path, version=version, grok_home=grok_home)
 
 
+_MISSING = object()
+
+
 def _resolve_path(report: dict[str, object], path: str) -> object:
     """Resolve a possibly dotted key path in a JSON object.
 
-    A missing key, or a non-dict encountered where a dict was expected, both
-    resolve to None (treated the same as an absent field by the caller).
+    Returns the `_MISSING` sentinel if any segment of the path is absent, or
+    if an intermediate segment is not itself an object. Both mean the field
+    could not be proven present, which the caller must treat as a failure -
+    never as an accepted empty result. This is distinct from a field that is
+    genuinely present with an explicit JSON `null` value or a non-list value,
+    which the caller rejects separately as "not an array".
     """
     value: object = report
     for part in path.split("."):
-        if type(value) is not dict:
-            return None
-        value = value.get(part)
+        if type(value) is not dict or part not in value:
+            return _MISSING
+        value = value[part]
     return value
 
 
@@ -303,8 +336,11 @@ def _require_isolated_configuration(inspect_text: str) -> None:
     active: list[str] = []
     for path in _MUST_BE_EMPTY:
         value = _resolve_path(report, path)
-        if value is None:
-            continue
+        if value is _MISSING:
+            raise GrokUnsafeConfigurationError(
+                f"Grok Build configuration report field {path} was required "
+                "to prove isolation but was absent"
+            )
         if type(value) is not list:
             raise GrokUnsafeConfigurationError(
                 f"Grok Build configuration report field {path} was not an array"

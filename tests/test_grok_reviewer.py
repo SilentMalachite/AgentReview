@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess as real_subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -25,21 +26,28 @@ from agent_review.reviewer import (
 )
 
 
-# Measured against the real `grok inspect --json` output (Grok Build 1.0.5):
-# top-level keys are camelCase ("mcpServers"), and the "Permissions -> Source"
-# line from the human-readable output is the nested field
-# `permissions.sources`, not a top-level "sources" key.
-ISOLATED_INSPECT = json.dumps(
-    {
+def base_inspect(**overrides: object) -> str:
+    """A `grok inspect --json` report with every `_MUST_BE_EMPTY` field
+    present and empty, plus vendor-bundled skills/agents that are allowed to
+    be non-empty. Measured against the real, correctly isolated CLI
+    (Grok Build 1.0.5); see the `_MUST_BE_EMPTY` comment in grok_reviewer.py.
+    """
+    payload: dict[str, object] = {
         "hooks": [],
         "plugins": [],
         "marketplaces": [],
         "mcpServers": [],
+        "lspServers": [],
+        "projectInstructions": [],
         "permissions": {"sources": []},
         "skills": [{"name": "pdf", "source": "bundled"}],
         "agents": [{"name": "general", "source": "bundled"}],
     }
-)
+    payload.update(overrides)
+    return json.dumps(payload)
+
+
+ISOLATED_INSPECT = base_inspect()
 
 
 def write_fake_grok(
@@ -161,17 +169,7 @@ class DiscoveryTests(unittest.TestCase):
                         discover_grok_build()
 
     def test_active_hooks_fail_closed(self) -> None:
-        leaked = json.dumps(
-            {
-                "hooks": [{"name": "on-start"}],
-                "plugins": [],
-                "marketplaces": [],
-                "mcpServers": [],
-                "permissions": {"sources": []},
-                "skills": [],
-                "agents": [],
-            }
-        )
+        leaked = base_inspect(hooks=[{"name": "on-start"}])
         with tempfile.TemporaryDirectory() as directory:
             executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
             with mock.patch(
@@ -182,17 +180,7 @@ class DiscoveryTests(unittest.TestCase):
                     discover_grok_build()
 
     def test_active_mcp_servers_fail_closed(self) -> None:
-        leaked = json.dumps(
-            {
-                "hooks": [],
-                "plugins": [],
-                "marketplaces": [],
-                "permissions": {"sources": []},
-                "skills": [],
-                "agents": [],
-                "mcpServers": [{"name": "remote"}],
-            }
-        )
+        leaked = base_inspect(mcpServers=[{"name": "remote"}])
         with tempfile.TemporaryDirectory() as directory:
             executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
             with mock.patch(
@@ -203,17 +191,7 @@ class DiscoveryTests(unittest.TestCase):
                     discover_grok_build()
 
     def test_active_plugins_fail_closed(self) -> None:
-        leaked = json.dumps(
-            {
-                "hooks": [],
-                "plugins": [{"name": "evil"}],
-                "marketplaces": [],
-                "mcpServers": [],
-                "permissions": {"sources": []},
-                "skills": [],
-                "agents": [],
-            }
-        )
+        leaked = base_inspect(plugins=[{"name": "evil"}])
         with tempfile.TemporaryDirectory() as directory:
             executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
             with mock.patch(
@@ -224,16 +202,33 @@ class DiscoveryTests(unittest.TestCase):
                     discover_grok_build()
 
     def test_active_marketplaces_fail_closed(self) -> None:
-        leaked = json.dumps(
-            {
-                "hooks": [],
-                "plugins": [],
-                "marketplaces": [{"name": "evil-market"}],
-                "mcpServers": [],
-                "permissions": {"sources": []},
-                "skills": [],
-                "agents": [],
-            }
+        leaked = base_inspect(marketplaces=[{"name": "evil-market"}])
+        with tempfile.TemporaryDirectory() as directory:
+            executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
+            with mock.patch(
+                "agent_review.grok_reviewer.shutil.which",
+                return_value=str(executable),
+            ):
+                with self.assertRaises(GrokUnsafeConfigurationError):
+                    discover_grok_build()
+
+    def test_active_lsp_servers_fail_closed(self) -> None:
+        leaked = base_inspect(lspServers=[{"name": "evil-lsp"}])
+        with tempfile.TemporaryDirectory() as directory:
+            executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
+            with mock.patch(
+                "agent_review.grok_reviewer.shutil.which",
+                return_value=str(executable),
+            ):
+                with self.assertRaises(GrokUnsafeConfigurationError):
+                    discover_grok_build()
+
+    def test_active_project_instructions_fail_closed(self) -> None:
+        # The most important entry: this is the surface that carries the
+        # user's global ~/.claude/CLAUDE.md and ~/.claude/rules/*.md into
+        # the reviewer's context. Proves the added key is actually wired in.
+        leaked = base_inspect(
+            projectInstructions=[{"path": "/Users/x/.claude/CLAUDE.md"}]
         )
         with tempfile.TemporaryDirectory() as directory:
             executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
@@ -245,20 +240,58 @@ class DiscoveryTests(unittest.TestCase):
                     discover_grok_build()
 
     def test_active_permission_sources_fail_closed(self) -> None:
-        # Regression for the corrected key: the brief guessed a top-level
+        # Regression for the corrected key: an early guess used a top-level
         # "sources" field; the real field is nested at permissions.sources
         # (the human-readable "Permissions -> Source:" line).
-        leaked = json.dumps(
-            {
-                "hooks": [],
-                "plugins": [],
-                "marketplaces": [],
-                "mcpServers": [],
-                "permissions": {"sources": [{"path": "/x/.grok/permissions.toml"}]},
-                "skills": [],
-                "agents": [],
-            }
+        leaked = base_inspect(
+            permissions={"sources": [{"path": "/x/.grok/permissions.toml"}]}
         )
+        with tempfile.TemporaryDirectory() as directory:
+            executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
+            with mock.patch(
+                "agent_review.grok_reviewer.shutil.which",
+                return_value=str(executable),
+            ):
+                with self.assertRaises(GrokUnsafeConfigurationError):
+                    discover_grok_build()
+
+    def test_missing_top_level_required_key_fails_closed(self) -> None:
+        # A required field entirely absent from the report must never be
+        # treated as "proven empty" - it must fail closed. This is the exact
+        # gap that let an earlier, wrongly-named constant silently pass a
+        # real leak through undetected.
+        payload = json.loads(ISOLATED_INSPECT)
+        del payload["hooks"]
+        leaked = json.dumps(payload)
+        with tempfile.TemporaryDirectory() as directory:
+            executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
+            with mock.patch(
+                "agent_review.grok_reviewer.shutil.which",
+                return_value=str(executable),
+            ):
+                with self.assertRaises(GrokUnsafeConfigurationError):
+                    discover_grok_build()
+
+    def test_missing_nested_required_key_fails_closed(self) -> None:
+        # permissions exists, but its "sources" child is absent - must also
+        # fail closed, not be treated as an accepted empty result.
+        leaked = base_inspect(permissions={"loaded": 0})
+        with tempfile.TemporaryDirectory() as directory:
+            executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
+            with mock.patch(
+                "agent_review.grok_reviewer.shutil.which",
+                return_value=str(executable),
+            ):
+                with self.assertRaises(GrokUnsafeConfigurationError):
+                    discover_grok_build()
+
+    def test_renamed_required_key_fails_closed(self) -> None:
+        # If a future Grok release renames "hooks" to something else, the
+        # preflight must fail closed rather than silently reporting
+        # isolation while the (now differently-named) field is unchecked.
+        payload = json.loads(ISOLATED_INSPECT)
+        payload["hookDefinitions"] = payload.pop("hooks")
+        leaked = json.dumps(payload)
         with tempfile.TemporaryDirectory() as directory:
             executable = write_fake_grok(Path(directory), inspect_stdout=leaked)
             with mock.patch(
@@ -313,6 +346,21 @@ class DiscoveryTests(unittest.TestCase):
                     discover_grok_build()
 
     def test_probes_never_inherit_the_ambient_environment(self) -> None:
+        # Strengthened beyond "discovery still succeeds": captures the
+        # actual `env` kwarg passed to every real subprocess.Popen call made
+        # during a full discover_grok_build() run and asserts none of the
+        # poisoned ambient variables reached any of the four probes. This is
+        # an integration-level check that EnvironmentTests (unit-level,
+        # against grok_reviewer_environment() directly) does not cover: it
+        # would catch a regression where _probe stopped passing env=... and
+        # _run_probe fell back to its Anthropic-flavored default.
+        captured_envs: list[dict[str, str]] = []
+        real_popen = real_subprocess.Popen
+
+        def capturing_popen(*args: object, **kwargs: object):
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            return real_popen(*args, **kwargs)
+
         with tempfile.TemporaryDirectory() as directory:
             executable = write_fake_grok(Path(directory))
             with mock.patch.dict(
@@ -320,14 +368,24 @@ class DiscoveryTests(unittest.TestCase):
                 {
                     "ANTHROPIC_BASE_URL": "https://gateway.invalid",
                     "GROK_SANDBOX": "none",
+                    "SECRET_TOKEN": "leak-me",
                 },
             ):
                 with mock.patch(
                     "agent_review.grok_reviewer.shutil.which",
                     return_value=str(executable),
                 ):
-                    reviewer = discover_grok_build()
+                    with mock.patch(
+                        "agent_review.reviewer.subprocess.Popen",
+                        side_effect=capturing_popen,
+                    ):
+                        reviewer = discover_grok_build()
         self.assertEqual(reviewer.name, "Grok Build")
+        self.assertEqual(len(captured_envs), 4)
+        for env in captured_envs:
+            self.assertNotIn("ANTHROPIC_BASE_URL", env)
+            self.assertNotIn("GROK_SANDBOX", env)
+            self.assertNotIn("SECRET_TOKEN", env)
 
     def test_isolated_configuration_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
