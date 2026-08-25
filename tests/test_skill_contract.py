@@ -19,7 +19,7 @@ PACKAGE_INIT_PATH = REPO_ROOT / "agent_review" / "__init__.py"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 EXPECTED_PROJECT = {
     "name": "agent-review",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Independent local code review by Claude Code or Grok Build for agent-driven development",
     "requires-python": ">=3.11",
     "dependencies": [],
