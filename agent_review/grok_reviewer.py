@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -183,6 +184,57 @@ _MUST_BE_EMPTY = (
     "permissions.sources",
 )
 
+# Content-free failure identifiers. Every fail-closed path in this module
+# attaches one, so an operator reading only stderr can tell WHICH preflight
+# step refused the run - the thing the CLI could not previously distinguish,
+# because it renders one generic sentence per exception type and never the
+# exception's own message.
+#
+# These are deliberately not free-form text. Each is a fixed slug written by
+# this module, drawn from either this block or the `_MUST_BE_EMPTY` field
+# names (themselves a fixed, hard-coded list in this file - never a key read
+# out of the inspect report). Nothing derived from a report's *contents*,
+# from a snapshot path, or from CLI output is ever folded into a reason, and
+# the CLI re-validates the slug shape before printing it, so even a future
+# caller that got this wrong could not leak content through this channel.
+#
+# The three isolation reasons below are suffixed at the raise site with the
+# offending field, e.g. `project-scope-config-hooks`, which is precisely the
+# distinction the CLI previously flattened into "safety capabilities are
+# unavailable" together with a missing `--help` flag.
+_REASON_ISOLATED_HOME = "isolated-home-unavailable"
+_REASON_VERSION_PROBE = "version-probe-failed"
+_REASON_EMPTY_VERSION = "empty-version"
+_REASON_HELP_PROBE = "help-probe-failed"
+_REASON_MISSING_CAPABILITIES = "missing-capabilities"
+_REASON_AUTH_PROBE = "auth-probe-failed"
+_REASON_AUTH_EMPTY_LISTING = "auth-probe-empty-model-listing"
+_REASON_UNEXPECTED_OS_ERROR = "unexpected-os-error"
+_REASON_PROMPT_NOT_UTF8 = "prompt-not-utf8"
+_REASON_PROMPT_STAGING = "prompt-staging-failed"
+# `{scope}` is "home" or "project"; `{field}` is a `_MUST_BE_EMPTY` entry,
+# lowercased with dots replaced by dashes so it stays a single slug.
+_REASON_SCOPE_PROBE = "{scope}-scope-probe-failed"
+_REASON_SCOPE_REPORT_INVALID = "{scope}-scope-report-not-json"
+_REASON_SCOPE_FIELD_ABSENT = "{scope}-scope-absent-{field}"
+_REASON_SCOPE_FIELD_NOT_ARRAY = "{scope}-scope-not-array-{field}"
+_REASON_SCOPE_FIELD_ACTIVE = "{scope}-scope-config-{field}"
+_REASON_INVOCATION_START = "invocation-start-failed"
+_REASON_INVOCATION_TIMEOUT = "invocation-timeout"
+_REASON_INVOCATION_EXIT = "invocation-nonzero-exit"
+_REASON_OUTPUT_NOT_UTF8 = "output-not-utf8"
+_REASON_OUTPUT_NOT_JSON = "output-not-unambiguous-json"
+_REASON_OUTPUT_ENVELOPE = "output-envelope-not-object"
+_REASON_OUTPUT_STOP_REASON = "output-stop-reason-not-end-turn"
+_REASON_OUTPUT_STRUCTURED = "output-structured-not-object"
+_REASON_OUTPUT_STRUCTURED_KEYS = "output-structured-key-set"
+
+
+def _field_slug(path: str) -> str:
+    """Render a `_MUST_BE_EMPTY` entry as a single lowercase reason slug."""
+    return path.replace(".", "-").lower()
+
+
 # Only these variables reach the Grok reviewer process. HOME and GROK_HOME are
 # always set explicitly by grok_reviewer_environment().
 _GROK_ENVIRONMENT_KEYS = frozenset(
@@ -291,6 +343,16 @@ def _isolated_home_guarded(
     of blaming the HOME. A cleanup failure while unwinding that body error
     takes precedence over it, exactly as an unwind-time cleanup failure
     already takes precedence over any other body exception below.
+
+    A body exception is ALWAYS re-raised, even in the (today impossible)
+    case where the temporary directory's `__exit__` returns truthy and so
+    asks for it to be suppressed. `TemporaryDirectory.__exit__` never
+    returns truthy in any current CPython, but honouring a suppression
+    request here would be the one path on which a failed `review()` returns
+    `None` to the workflow instead of raising - a silent, fail-open outcome
+    in a module whose entire contract is to fail closed. Refusing the
+    suppression costs nothing when it cannot happen and keeps the guarantee
+    total if it ever can.
     """
     try:
         home_cm = _isolated_home()
@@ -298,25 +360,26 @@ def _isolated_home_guarded(
     except OSError as error:
         raise error_type(
             f"Grok Build {component} could not create or clean up an "
-            "isolated HOME: " + _safe_os_error(error)
+            "isolated HOME: " + _safe_os_error(error),
+            reason=_REASON_ISOLATED_HOME,
         ) from None
 
     try:
         yield home
     except BaseException as body_error:
         try:
-            suppressed = home_cm.__exit__(*sys.exc_info())
+            home_cm.__exit__(*sys.exc_info())
         except OSError as cleanup_error:
             raise error_type(
                 f"Grok Build {component} could not create or clean up an "
-                "isolated HOME: " + _safe_os_error(cleanup_error)
+                "isolated HOME: " + _safe_os_error(cleanup_error),
+                reason=_REASON_ISOLATED_HOME,
             ) from None
-        if suppressed:
-            return
         if isinstance(body_error, OSError):
             raise error_type(
                 f"Grok Build {component} failed due to an unexpected OS "
-                "error: " + _safe_os_error(body_error)
+                "error: " + _safe_os_error(body_error),
+                reason=_REASON_UNEXPECTED_OS_ERROR,
             ) from None
         raise
     else:
@@ -325,7 +388,8 @@ def _isolated_home_guarded(
         except OSError as cleanup_error:
             raise error_type(
                 f"Grok Build {component} could not create or clean up an "
-                "isolated HOME: " + _safe_os_error(cleanup_error)
+                "isolated HOME: " + _safe_os_error(cleanup_error),
+                reason=_REASON_ISOLATED_HOME,
             ) from None
 
 
@@ -339,6 +403,7 @@ def _probe(
     home: str,
     grok_home: str,
     cwd: Path | None = None,
+    reason: str | None = None,
 ) -> str:
     """Run one Grok probe under the isolated environment, failing closed.
 
@@ -347,6 +412,11 @@ def _probe(
     configuration to discover). Passing a real directory - the snapshot
     root - lets the same probe logic be reused from the project-scope
     vantage point too; see the call in ``GrokBuildReviewer.review()``.
+
+    ``reason`` is the content-free identifier attached to whatever failure
+    this probe raises. Discovery runs four probes that all raise the same
+    two or three exception types, so without it the CLI cannot say which
+    one refused; see the ``_REASON_*`` block above.
     """
     result = _run_probe(
         [str(executable), *arguments],
@@ -357,6 +427,7 @@ def _probe(
         env=grok_reviewer_environment(home=home, grok_home=grok_home),
         interrupt_type=GrokInterruptedError,
         cwd=cwd,
+        reason=reason,
     )
     return result.stdout
 
@@ -390,9 +461,13 @@ def discover_grok_build(
             error_type=GrokCapabilityError,
             home=home,
             grok_home=grok_home,
+            reason=_REASON_VERSION_PROBE,
         ).strip()
         if not version:
-            raise GrokCapabilityError("Grok Build version check returned no version")
+            raise GrokCapabilityError(
+                "Grok Build version check returned no version",
+                reason=_REASON_EMPTY_VERSION,
+            )
 
         help_text = _probe(
             executable_path,
@@ -402,6 +477,7 @@ def discover_grok_build(
             error_type=GrokCapabilityError,
             home=home,
             grok_home=grok_home,
+            reason=_REASON_HELP_PROBE,
         )
         help_options = frozenset(_HELP_OPTION.findall(help_text))
         missing = [
@@ -410,7 +486,8 @@ def discover_grok_build(
         if missing:
             raise GrokCapabilityError(
                 "Grok Build cannot prove required safe capabilities: "
-                + ", ".join(missing)
+                + ", ".join(missing),
+                reason=_REASON_MISSING_CAPABILITIES,
             )
 
         inspect_text = _probe(
@@ -421,6 +498,7 @@ def discover_grok_build(
             error_type=GrokUnsafeConfigurationError,
             home=home,
             grok_home=grok_home,
+            reason=_REASON_SCOPE_PROBE.format(scope="home"),
         )
         _require_isolated_configuration(inspect_text)
 
@@ -439,10 +517,12 @@ def discover_grok_build(
             error_type=GrokAuthenticationError,
             home=home,
             grok_home=grok_home,
+            reason=_REASON_AUTH_PROBE,
         )
         if not models_text.strip():
             raise GrokAuthenticationError(
-                "Grok Build usability check returned no model listing"
+                "Grok Build usability check returned no model listing",
+                reason=_REASON_AUTH_EMPTY_LISTING,
             )
 
     return GrokBuildReviewer(executable_path, version=version, grok_home=grok_home)
@@ -495,12 +575,24 @@ def _require_isolated_configuration(inspect_text: str, *, scope: str = "home") -
     tell which of the two probes failed; it never changes which fields are
     required, what counts as empty, or the fail-closed-on-unresolvable-field
     behavior below.
+
+    Every failure raised here also carries a content-free ``reason``
+    naming the scope and the offending field (`project-scope-config-hooks`,
+    `home-scope-absent-mcpservers`, ...). Without it the CLI collapses this
+    exception and a missing `--help` flag into the same single sentence, so
+    an operator cannot tell "your CLI is too old" from "the code under
+    review is carrying configuration that survived isolation" - two
+    failures with completely different responses. The reason is built from
+    `scope` plus a `_MUST_BE_EMPTY` entry, both hard-coded in this file;
+    the *entry counts* and every value inside the report stay in the
+    exception message, which the CLI never prints.
     """
     json_valid, report = strict_json_loads(inspect_text)
     if not json_valid or type(report) is not dict:
         raise GrokUnsafeConfigurationError(
             f"Grok Build {scope}-scope configuration report was not valid "
-            "unambiguous JSON"
+            "unambiguous JSON",
+            reason=_REASON_SCOPE_REPORT_INVALID.format(scope=scope),
         )
     active: list[str] = []
     for path in _MUST_BE_EMPTY:
@@ -508,19 +600,35 @@ def _require_isolated_configuration(inspect_text: str, *, scope: str = "home") -
         if value is _MISSING:
             raise GrokUnsafeConfigurationError(
                 f"Grok Build {scope}-scope configuration report field {path} "
-                "was required to prove isolation but was absent"
+                "was required to prove isolation but was absent",
+                reason=_REASON_SCOPE_FIELD_ABSENT.format(
+                    scope=scope, field=_field_slug(path)
+                ),
             )
         if type(value) is not list:
             raise GrokUnsafeConfigurationError(
                 f"Grok Build {scope}-scope configuration report field {path} "
-                "was not an array"
+                "was not an array",
+                reason=_REASON_SCOPE_FIELD_NOT_ARRAY.format(
+                    scope=scope, field=_field_slug(path)
+                ),
             )
         if value:
             active.append(f"{path}={len(value)}")
     if active:
+        # Every leaking field is named, in `_MUST_BE_EMPTY` order, so a
+        # snapshot leaking two surfaces is not silently reported as one.
+        # Only the field NAMES cross into the reason - never the counts,
+        # which stay in the (unprinted) message.
         raise GrokUnsafeConfigurationError(
             f"Grok Build {scope}-scope discovered external configuration "
-            "that cannot be neutralized: " + ", ".join(sorted(active))
+            "that cannot be neutralized: " + ", ".join(sorted(active)),
+            reason=",".join(
+                _REASON_SCOPE_FIELD_ACTIVE.format(
+                    scope=scope, field=_field_slug(entry.split("=", 1)[0])
+                )
+                for entry in active
+            ),
         )
 
 
@@ -629,7 +737,10 @@ class GrokBuildReviewer:
         invocation_timeout = _positive_timeout(timeout)
         prompt_valid, prompt_bytes = strict_utf8_encode(prompt)
         if not prompt_valid:
-            raise GrokInvocationError("Grok Build review prompt was not valid UTF-8")
+            raise GrokInvocationError(
+                "Grok Build review prompt was not valid UTF-8",
+                reason=_REASON_PROMPT_NOT_UTF8,
+            )
 
         with _isolated_home_guarded(GrokInvocationError, "review") as home:
             # Project-scope isolation probe. discover_grok_build() only
@@ -665,6 +776,7 @@ class GrokBuildReviewer:
                     home=home,
                     grok_home=self._grok_home,
                     cwd=Path(cwd),
+                    reason=_REASON_SCOPE_PROBE.format(scope="project"),
                 )
                 _require_isolated_configuration(
                     project_inspect_text, scope="project"
@@ -693,7 +805,8 @@ class GrokBuildReviewer:
                 write_failed = True
             if write_failed:
                 raise GrokInvocationError(
-                    "Grok Build reviewer prompt could not be staged safely"
+                    "Grok Build reviewer prompt could not be staged safely",
+                    reason=_REASON_PROMPT_STAGING,
                 ) from None
             try:
                 command = build_grok_command(
@@ -767,7 +880,8 @@ class GrokBuildReviewer:
             os_diagnostic = _safe_os_error(error)
         if os_diagnostic is not None:
             raise GrokInvocationError(
-                "Grok Build reviewer could not start: " + os_diagnostic
+                "Grok Build reviewer could not start: " + os_diagnostic,
+                reason=_REASON_INVOCATION_START,
             )
         assert process is not None
 
@@ -784,7 +898,8 @@ class GrokBuildReviewer:
 
         if timed_out:
             raise GrokInvocationError(
-                f"Grok Build review timed out after {timeout:g} seconds"
+                f"Grok Build review timed out after {timeout:g} seconds",
+                reason=_REASON_INVOCATION_TIMEOUT,
             )
         if interrupted:
             raise GrokInterruptedError("Grok Build review was interrupted")
@@ -799,6 +914,7 @@ class GrokBuildReviewer:
                     stdout_bytes=len(stdout),
                     stderr_bytes=len(stderr),
                 ),
+                reason=_REASON_INVOCATION_EXIT,
             )
             stdout = b""
             stderr = b""
@@ -807,8 +923,54 @@ class GrokBuildReviewer:
 
         stdout_valid, decoded_stdout = strict_utf8_decode(stdout)
         if not stdout_valid:
-            raise GrokOutputError("Grok Build stdout was not valid UTF-8")
+            raise GrokOutputError(
+                "Grok Build stdout was not valid UTF-8",
+                reason=_REASON_OUTPUT_NOT_UTF8,
+            )
         return parse_grok_output(decoded_stdout)
+
+
+# Mirrors reviewer.py's `_OBSERVED_ERROR_SUBTYPE`, which is the shape the CLI
+# re-validates a `ProcessDiagnostic.observed_subtype` against before printing
+# it. Duplicated as an explicit local constraint rather than imported so that
+# what this module is willing to surface is legible at the point it decides
+# to surface it; the CLI's own check remains the authority either way.
+_SAFE_STOP_REASON = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
+
+
+def _safe_stop_reason(value: object) -> str | None:
+    """Return an observed `stopReason` only if it is content-free by shape.
+
+    Be precise about what this does and does not guarantee. A `stopReason`
+    is chosen by the reviewer process, and this function admits it on SHAPE
+    alone - there is no allowlist of known values, because no value other
+    than `"end_turn"` has been measured against a real Grok Build response
+    and inventing one would be a guess. So a reviewer executable that chose
+    to could put up to 64 characters of its own choosing onto the
+    operator's stderr through this field, encoded as `[a-z][a-z0-9_]*`.
+
+    That is accepted deliberately, on the same terms as Claude Code's
+    already-existing `observed_subtype` (reviewer.py's
+    `_reported_failure_metadata`, which uses the identical shape check):
+    a reviewer process that wanted to emit attacker-chosen text has a far
+    wider channel available in the findings it returns, which are validated
+    for structure but carry free-form `title` / `description` strings into
+    the artifact. What this field must never become is a route for
+    *inspected data* - snapshot contents, paths, environment - to reach the
+    terminal, and it is not one: nothing here reads anything but the
+    envelope's own `stopReason`.
+
+    Anything that is not already a bare lowercase identifier (a non-string,
+    prose, mixed case, punctuation, a newline that could forge a second
+    `agent-review:` line) yields None, and the failure is reported without
+    a subtype exactly as before this field existed - never truncated,
+    escaped, or otherwise coerced into printability.
+    """
+    if type(value) is not str:
+        return None
+    if _SAFE_STOP_REASON.fullmatch(value) is None:
+        return None
+    return value
 
 
 def parse_grok_output(stdout: str) -> ReviewerOutput:
@@ -848,20 +1010,59 @@ def parse_grok_output(stdout: str) -> ReviewerOutput:
         schema-controlled the same way Claude Code's is.
       - `thought` (model reasoning prose) is never read here, is never
         included in any error message, and never influences parsing.
+
+    Rejecting a non-`end_turn` `stopReason` stays fail-closed and
+    unconditional, but the observed value is now carried out as a
+    ``ProcessDiagnostic.observed_subtype`` when - and only when - it
+    already matches the CLI's content-free subtype shape (lowercase ASCII
+    identifier, <=64 chars). Every such rejection remains exit code 5, the
+    same as any other malformed output; what the operator gains is that
+    "stopped early" is separable from "the bytes were not usable JSON", and
+    that whatever Grok called the stop is visible.
+
+    The value is passed through, NOT interpreted. `"end_turn"` is the only
+    `stopReason` ever measured against a real Grok Build response, so this
+    module does not know which spelling turn exhaustion, a refusal, or a
+    tool error produces, and deliberately does not guess: nothing here maps
+    a value to a cause, selects a message, or changes an exit code. That
+    mirrors how reviewer.py already separates an *observed* Claude subtype
+    (shape-checked, shown to the operator) from a *reported* one
+    (allowlisted by `_REPORTED_ERROR_SUBTYPES`, and the only kind permitted
+    to select an error message). A value that does not fit the safe shape
+    (mixed case, punctuation, prose, a non-string) is simply not surfaced
+    rather than sanitized into something printable. See SPEC.md Sec 15.3
+    item 5.
     """
     json_valid, envelope = strict_json_loads(stdout)
     if not json_valid:
-        raise GrokOutputError("Grok Build stdout was not valid unambiguous JSON")
+        raise GrokOutputError(
+            "Grok Build stdout was not valid unambiguous JSON",
+            reason=_REASON_OUTPUT_NOT_JSON,
+        )
     if type(envelope) is not dict:
-        raise GrokOutputError("Grok Build output envelope must be an object")
-    if envelope.get("stopReason") != "end_turn":
-        raise GrokOutputError("Grok Build output stopReason was not end_turn")
+        raise GrokOutputError(
+            "Grok Build output envelope must be an object",
+            reason=_REASON_OUTPUT_ENVELOPE,
+        )
+    stop_reason = envelope.get("stopReason")
+    if stop_reason != "end_turn":
+        raise GrokOutputError(
+            "Grok Build output stopReason was not end_turn",
+            diagnostic=ProcessDiagnostic(
+                observed_subtype=_safe_stop_reason(stop_reason)
+            ),
+            reason=_REASON_OUTPUT_STOP_REASON,
+        )
     structured = envelope.get("structuredOutput")
     if type(structured) is not dict:
-        raise GrokOutputError("Grok Build structuredOutput must be an object")
+        raise GrokOutputError(
+            "Grok Build structuredOutput must be an object",
+            reason=_REASON_OUTPUT_STRUCTURED,
+        )
     if set(structured) != {"findings"}:
         raise GrokOutputError(
-            "Grok Build structuredOutput must contain only findings"
+            "Grok Build structuredOutput must contain only findings",
+            reason=_REASON_OUTPUT_STRUCTURED_KEYS,
         )
     return ReviewerOutput(
         findings=validate_findings(structured["findings"], error=GrokOutputError)

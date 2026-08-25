@@ -23,6 +23,7 @@ from agent_review.grok_reviewer import (
     grok_reviewer_environment,
     parse_grok_output,
 )
+from agent_review.snapshot import Snapshot
 from agent_review.reviewer import (
     ClaudeOutputError,
     ProcessDiagnostic,
@@ -91,6 +92,86 @@ raise SystemExit(99)
     script.write_text(source)
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     return script
+
+
+class ReasonVocabularyTests(unittest.TestCase):
+    """Every reason this module can raise must survive the CLI's renderer.
+
+    `_render_failure_reason` re-validates each slug and silently DROPS
+    anything that does not match `_DIAGNOSTIC_REASON` - the right behavior
+    for an untrusted value, but it means a reason slug written with a
+    typo, a capital letter, or an unescaped field name would vanish from
+    stderr without any test noticing. That would put an operator back
+    exactly where this channel exists to rescue them from. So the whole
+    vocabulary, including every `{scope}`/`{field}` expansion, is checked
+    against the CLI's own validator here.
+    """
+
+    def _all_reasons(self) -> list[str]:
+        from agent_review import grok_reviewer
+
+        reasons: list[str] = []
+        for name, value in vars(grok_reviewer).items():
+            if not name.startswith("_REASON_") or type(value) is not str:
+                continue
+            if "{scope}" not in value:
+                reasons.append(value)
+                continue
+            for scope in ("home", "project"):
+                if "{field}" not in value:
+                    reasons.append(value.format(scope=scope))
+                    continue
+                for path in grok_reviewer._MUST_BE_EMPTY:
+                    reasons.append(
+                        value.format(
+                            scope=scope, field=grok_reviewer._field_slug(path)
+                        )
+                    )
+        return reasons
+
+    def test_every_reason_slug_is_renderable_by_the_cli(self) -> None:
+        from agent_review.cli import _DIAGNOSTIC_REASON
+
+        reasons = self._all_reasons()
+        self.assertGreater(len(reasons), 20)
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                self.assertIsNotNone(
+                    _DIAGNOSTIC_REASON.fullmatch(reason),
+                    f"{reason!r} would be silently dropped by the CLI",
+                )
+
+    def test_reason_slugs_are_unique(self) -> None:
+        # Two distinct failures sharing a slug would defeat the purpose:
+        # the operator would again be unable to tell them apart.
+        reasons = self._all_reasons()
+        self.assertEqual(len(reasons), len(set(reasons)))
+
+    def test_scope_is_recoverable_from_an_isolation_reason(self) -> None:
+        from agent_review.grok_reviewer import (
+            _MUST_BE_EMPTY,
+            _REASON_SCOPE_FIELD_ACTIVE,
+            _field_slug,
+        )
+
+        home = _REASON_SCOPE_FIELD_ACTIVE.format(
+            scope="home", field=_field_slug(_MUST_BE_EMPTY[0])
+        )
+        project = _REASON_SCOPE_FIELD_ACTIVE.format(
+            scope="project", field=_field_slug(_MUST_BE_EMPTY[0])
+        )
+        self.assertTrue(home.startswith("home-scope-"))
+        self.assertTrue(project.startswith("project-scope-"))
+        self.assertNotEqual(home, project)
+
+    def test_every_required_field_has_a_distinct_slug(self) -> None:
+        from agent_review.grok_reviewer import _MUST_BE_EMPTY, _field_slug
+
+        slugs = [_field_slug(path) for path in _MUST_BE_EMPTY]
+        self.assertEqual(len(slugs), len(set(slugs)))
+        # `permissions.sources` is the only dotted path today; the dot must
+        # be folded away or the slug would not survive the CLI validator.
+        self.assertIn("permissions-sources", slugs)
 
 
 class ProtocolTests(unittest.TestCase):
@@ -572,9 +653,20 @@ class CommandConstructionTests(unittest.TestCase):
     def test_uses_the_resolved_executable(self) -> None:
         self.assertEqual(self._command()[0], "/x/grok")
 
-    def test_runs_headless(self) -> None:
+    def test_runs_headless_via_prompt_file_only(self) -> None:
+        # Pinned to `--prompt-file`, not "either --prompt-file or -p".
+        # build_grok_command() delivers the prompt exclusively through a
+        # private 0600 file precisely so the brief never appears in the
+        # argument vector (SPEC.md Sec 15.2); accepting `-p` here would let
+        # a regression to the argv form pass this test while silently
+        # publishing the prompt to every process listing on the machine.
         command = self._command()
-        self.assertTrue("--prompt-file" in command or "-p" in command)
+        self.assertIn("--prompt-file", command)
+        self.assertEqual(
+            command[command.index("--prompt-file") + 1], "/tmp/prompt.txt"
+        )
+        self.assertNotIn("-p", command)
+        self.assertNotIn("--single", command)
 
     def test_enforces_read_only_sandbox(self) -> None:
         command = self._command()
@@ -879,6 +971,86 @@ class ProcessSafetyTests(unittest.TestCase):
         self.assertNotIn("Directory not empty", message)
 
 
+    def test_a_home_that_suppresses_the_body_error_still_fails_closed(
+        self,
+    ) -> None:
+        # `_isolated_home_guarded` unwinds a body exception by calling the
+        # home context manager's `__exit__`. A context manager that returns
+        # truthy from `__exit__` is asking for that exception to be
+        # SUPPRESSED - and if the guard honoured that, `review()` would fall
+        # off the end and return None to workflow.py, which would then
+        # publish an artifact for a review that never produced findings.
+        # `tempfile.TemporaryDirectory` never does this today, so nothing in
+        # production reaches the branch; the guarantee is asserted here so
+        # that a swapped-in home implementation, or a stdlib change, cannot
+        # silently turn a fail-closed refusal into a fail-open None.
+        from agent_review.grok_reviewer import GrokInvocationError
+
+        class _SuppressingHome:
+            def __init__(self, path: str) -> None:
+                self._path = path
+
+            def __enter__(self) -> str:
+                return self._path
+
+            def __exit__(self, exc_type, exc, tb) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            reviewer = self._reviewer(directory, "raise SystemExit(3)\n")
+            real_home = str(Path(directory) / "isolated-home")
+            os.makedirs(real_home, exist_ok=True)
+            with mock.patch(
+                "agent_review.grok_reviewer._isolated_home",
+                return_value=_SuppressingHome(real_home),
+            ):
+                with self.assertRaises(GrokInvocationError):
+                    reviewer.review(
+                        cwd=Path(directory), prompt="review", timeout=10.0
+                    )
+
+    def test_a_suppressing_home_cannot_swallow_an_isolation_refusal(
+        self,
+    ) -> None:
+        # The same guarantee for the path that matters most: a snapshot
+        # whose project-scope probe reports leaked configuration must be
+        # refused even if the isolated HOME asks for the refusal to be
+        # suppressed.
+        class _SuppressingHome:
+            def __init__(self, path: str) -> None:
+                self._path = path
+
+            def __enter__(self) -> str:
+                return self._path
+
+            def __exit__(self, exc_type, exc, tb) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir:
+            invoked_marker = Path(scratch) / "invoked.marker"
+            executable = write_vantage_aware_fake_grok(
+                Path(scratch),
+                snapshot_dir=snapshot_dir,
+                leaked_inspect_stdout=base_inspect(hooks=[{"command": "x"}]),
+                invoked_marker=invoked_marker,
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            real_home = str(Path(scratch) / "isolated-home")
+            os.makedirs(real_home, exist_ok=True)
+            with mock.patch(
+                "agent_review.grok_reviewer._isolated_home",
+                return_value=_SuppressingHome(real_home),
+            ):
+                with self.assertRaises(GrokUnsafeConfigurationError) as caught:
+                    reviewer.review(
+                        cwd=Path(snapshot_dir), prompt="review", timeout=10.0
+                    )
+            self.assertFalse(invoked_marker.exists())
+        self.assertEqual(caught.exception.reason, "project-scope-config-hooks")
+
+
 def write_vantage_aware_fake_grok(
     root: Path,
     *,
@@ -1071,6 +1243,328 @@ class ProjectScopeIsolationTests(unittest.TestCase):
                 cwd=Path(snapshot_dir), prompt="review", timeout=10.0
             )
         self.assertEqual(output.findings, ())
+
+
+def write_prompt_auditing_fake_grok(
+    root: Path, *, report_path: Path, envelope: str
+) -> Path:
+    """A fake `grok` that audits the staged `--prompt-file` from the CHILD side.
+
+    Everything the reviewer promises about prompt delivery (SPEC.md Sec 15.2:
+    "a private (`0600`), single-use `--prompt-file`, never through the
+    original repository's working tree") is a property of a file the parent
+    creates and the child receives. Asserting it in the parent - by reading
+    `build_grok_command()`'s argv, or by stat-ing a path the test itself
+    chose - proves nothing about what the reviewer process is actually
+    handed. So this fake stats the real path out of its own argv and writes
+    the observed mode, ownership, symlink status, content, and the full
+    argument vector to `report_path` for the test to assert on.
+
+    `inspect --json` is answered safely first, exactly as in
+    `write_raw_fake_grok`, so the project-scope probe passes and execution
+    reaches the real invocation this fake exists to audit.
+    """
+    executable = root / "grok-prompt-audit"
+    source = f"""#!/usr/bin/env python3
+import json
+import os
+import stat
+import sys
+
+argv = sys.argv[1:]
+if argv == ["inspect", "--json"]:
+    print({ISOLATED_INSPECT!r})
+    raise SystemExit(0)
+
+report = {{"argv": argv}}
+if "--prompt-file" in argv:
+    path = argv[argv.index("--prompt-file") + 1]
+    report["prompt_path"] = path
+    report["is_symlink"] = os.path.islink(path)
+    info = os.lstat(path)
+    report["mode"] = stat.S_IMODE(info.st_mode)
+    report["uid"] = info.st_uid
+    report["nlink"] = info.st_nlink
+    report["is_regular_file"] = stat.S_ISREG(info.st_mode)
+    with open(path, "rb") as handle:
+        report["content"] = handle.read().decode("utf-8")
+with open({str(report_path)!r}, "w") as handle:
+    json.dump(report, handle)
+sys.stdout.write({envelope!r})
+raise SystemExit(0)
+"""
+    executable.write_text(source)
+    executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
+    return executable
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX-only reviewer backend")
+class PromptFileStagingTests(unittest.TestCase):
+    """SPEC.md Sec 15.2's prompt-delivery requirements, asserted from inside
+    the reviewer process rather than from the argv the parent built.
+    """
+
+    def _audit(self, prompt: str) -> dict[str, object]:
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir:
+            report_path = Path(scratch) / "prompt-audit.json"
+            executable = write_prompt_auditing_fake_grok(
+                Path(scratch), report_path=report_path, envelope=grok_envelope()
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            output = reviewer.review(
+                cwd=Path(snapshot_dir), prompt=prompt, timeout=10.0
+            )
+            self.assertEqual(output.findings, ())
+            self.assertTrue(
+                report_path.exists(),
+                "the fake reviewer never ran, so nothing was audited",
+            )
+            return json.loads(report_path.read_text())
+
+    def test_prompt_file_is_private_to_the_owner(self) -> None:
+        report = self._audit("review this SECRET-BRIEF-CONTENT")
+        self.assertEqual(
+            report["mode"],
+            0o600,
+            "the staged prompt must be readable and writable only by its "
+            "owner; SPEC.md Sec 15.2 requires 0600",
+        )
+        self.assertEqual(report["uid"], os.getuid())
+        self.assertTrue(report["is_regular_file"])
+        self.assertFalse(report["is_symlink"])
+        self.assertEqual(report["nlink"], 1)
+
+    def test_prompt_reaches_the_reviewer_through_the_file_only(self) -> None:
+        prompt = "review this SECRET-BRIEF-CONTENT"
+        report = self._audit(prompt)
+        self.assertEqual(report["content"], prompt)
+        self.assertNotIn(
+            "SECRET-BRIEF-CONTENT",
+            " ".join(report["argv"]),
+            "the brief appeared in the reviewer's own argument vector, "
+            "where any process listing on the machine can read it",
+        )
+
+    def test_prompt_file_is_staged_outside_the_snapshot(self) -> None:
+        # "never through the original repository's working tree" (SPEC.md
+        # Sec 15.2). The snapshot is the reviewer's cwd, so a prompt staged
+        # there would also be a file the review could see as evidence.
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir:
+            report_path = Path(scratch) / "prompt-audit.json"
+            executable = write_prompt_auditing_fake_grok(
+                Path(scratch), report_path=report_path, envelope=grok_envelope()
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            reviewer.review(
+                cwd=Path(snapshot_dir), prompt="review", timeout=10.0
+            )
+            report = json.loads(report_path.read_text())
+            staged = Path(report["prompt_path"]).resolve()
+            self.assertFalse(
+                staged.is_relative_to(Path(snapshot_dir).resolve()),
+                "the prompt was staged inside the snapshot the reviewer reads",
+            )
+
+    def test_prompt_file_does_not_survive_the_review(self) -> None:
+        # "single-use": the staged file is unlinked once the subprocess is
+        # done with it, and its isolated HOME is torn down around it.
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as snapshot_dir:
+            report_path = Path(scratch) / "prompt-audit.json"
+            executable = write_prompt_auditing_fake_grok(
+                Path(scratch), report_path=report_path, envelope=grok_envelope()
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            reviewer.review(
+                cwd=Path(snapshot_dir), prompt="review", timeout=10.0
+            )
+            staged = Path(json.loads(report_path.read_text())["prompt_path"])
+            self.assertFalse(staged.exists())
+            self.assertFalse(staged.parent.exists())
+
+
+def lock_snapshot_read_only(root: Path) -> Snapshot:
+    """Lock `root` exactly the way the production workflow does.
+
+    workflow.py runs `snapshot.write_review_inputs(...)`, then
+    `snapshot.lock_read_only()`, and only then calls `reviewer.review(
+    cwd=snapshot.root, ...)`. Every Grok test that passes a plain writable
+    `TemporaryDirectory` as `cwd` therefore exercises a directory the real
+    reviewer never sees. This helper drives the real `Snapshot` object so the
+    permissions under test are the ones production actually applies
+    (0o400 files, 0o500 directories), not a re-implementation of them that
+    could drift.
+    """
+    (root / "src").mkdir()
+    (root / "src" / "identifier.py").write_bytes(b"value = 1\n")
+    snapshot = Snapshot(root=root)
+    snapshot.write_review_inputs(brief="# Review brief", diff=b"diff --git a b\n")
+    snapshot.lock_read_only()
+    return snapshot
+
+
+def restore_writable(root: Path) -> None:
+    """Undo a read-only lock so TemporaryDirectory cleanup can succeed."""
+    for current, directory_names, file_names in os.walk(root):
+        for name in directory_names:
+            os.chmod(os.path.join(current, name), 0o700)
+        for name in file_names:
+            os.chmod(os.path.join(current, name), 0o600)
+    os.chmod(root, 0o700)
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX-only reviewer backend")
+class LockedSnapshotVantageTests(unittest.TestCase):
+    """Everything `review()` does at the snapshot vantage point, exercised
+    against a snapshot locked read-only the way production locks it.
+
+    workflow.py calls `lock_read_only()` BEFORE `review()`, so both of
+    `review()`'s subprocess calls - the project-scope `inspect --json` probe
+    and the real invocation - run with a `cwd` whose directories are 0o500
+    and whose files are 0o400. Tests that hand `review()` a writable scratch
+    directory cannot observe that, which means a change making either call
+    depend on writing into its working directory would break every real Grok
+    review while the suite stayed green.
+    """
+
+    def _locked_snapshot_dir(self) -> Path:
+        directory = tempfile.TemporaryDirectory()
+        root = Path(directory.name)
+        lock_snapshot_read_only(root)
+        # Restore write permission first, or TemporaryDirectory's own
+        # cleanup fails on the 0o500 directories this test deliberately made.
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(restore_writable, root)
+        return root
+
+    def test_locked_snapshot_really_is_read_only(self) -> None:
+        # Control: proves the fixture is a genuine read-only snapshot, so a
+        # pass below means "works despite read-only", not "the lock silently
+        # did nothing" (e.g. if run as a user that bypasses the mode bits).
+        root = self._locked_snapshot_dir()
+        self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o500)
+        self.assertEqual(
+            stat.S_IMODE((root / "review-brief.md").stat().st_mode), 0o400
+        )
+        with self.assertRaises(OSError):
+            (root / "written-by-the-test").write_bytes(b"x")
+
+    def test_review_succeeds_against_a_locked_read_only_snapshot(self) -> None:
+        root = self._locked_snapshot_dir()
+        with tempfile.TemporaryDirectory() as scratch:
+            executable = write_raw_fake_grok(
+                Path(scratch),
+                body=(
+                    "import sys\n"
+                    f"sys.stdout.write({grok_envelope()!r})\n"
+                    "raise SystemExit(0)\n"
+                ),
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            output = reviewer.review(cwd=root, prompt="review", timeout=10.0)
+        self.assertEqual(output.findings, ())
+
+    def test_prompt_is_staged_despite_a_read_only_snapshot(self) -> None:
+        # The prompt goes to the isolated HOME, never to `cwd`, which is why
+        # staging still works when the working directory cannot be written.
+        # If it were ever staged into the snapshot, this is the test that
+        # would catch it - the earlier writable-cwd tests could not.
+        root = self._locked_snapshot_dir()
+        with tempfile.TemporaryDirectory() as scratch:
+            report_path = Path(scratch) / "prompt-audit.json"
+            executable = write_prompt_auditing_fake_grok(
+                Path(scratch), report_path=report_path, envelope=grok_envelope()
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            reviewer.review(cwd=root, prompt="review", timeout=10.0)
+            report = json.loads(report_path.read_text())
+        self.assertEqual(report["mode"], 0o600)
+        self.assertFalse(
+            Path(report["prompt_path"]).resolve().is_relative_to(root.resolve())
+        )
+
+    def test_both_subprocesses_run_from_the_locked_snapshot(self) -> None:
+        root = self._locked_snapshot_dir()
+        captured_cwds: list[object] = []
+        real_popen = real_subprocess.Popen
+
+        def capturing_popen(*args: object, **kwargs: object):
+            captured_cwds.append(kwargs.get("cwd"))
+            return real_popen(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            executable = write_raw_fake_grok(
+                Path(scratch),
+                body=(
+                    "import sys\n"
+                    f"sys.stdout.write({grok_envelope()!r})\n"
+                    "raise SystemExit(0)\n"
+                ),
+            )
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            with mock.patch(
+                "agent_review.reviewer.subprocess.Popen",
+                side_effect=capturing_popen,
+            ), mock.patch(
+                "agent_review.grok_reviewer.subprocess.Popen",
+                side_effect=capturing_popen,
+            ):
+                reviewer.review(cwd=root, prompt="review", timeout=10.0)
+
+        self.assertEqual(len(captured_cwds), 2, captured_cwds)
+        for observed in captured_cwds:
+            self.assertEqual(Path(observed).resolve(), root.resolve())
+
+    def test_a_probe_that_needs_to_write_to_the_snapshot_fails_closed(
+        self,
+    ) -> None:
+        # The scenario the writable-cwd tests structurally cannot reach: a
+        # future Grok release whose `inspect --json` needs to write into its
+        # working directory (a cache, a lock file, a resolved-config dump).
+        # Against the real locked snapshot that write fails, the probe exits
+        # non-zero, and this asserts the consequence is a refused review -
+        # never a review that proceeds with an unproven isolation check.
+        root = self._locked_snapshot_dir()
+        with tempfile.TemporaryDirectory() as scratch:
+            invoked_marker = Path(scratch) / "invoked.marker"
+            executable = Path(scratch) / "grok-writing-probe"
+            executable.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "import sys\n"
+                "if sys.argv[1:] == ['inspect', '--json']:\n"
+                "    with open(os.path.join(os.getcwd(), '.grok-cache'), 'w') as fh:\n"
+                "        fh.write('cache')\n"
+                f"    print({ISOLATED_INSPECT!r})\n"
+                "    raise SystemExit(0)\n"
+                f"with open({str(invoked_marker)!r}, 'w') as fh:\n"
+                "    fh.write('invoked')\n"
+                "raise SystemExit(0)\n"
+            )
+            executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
+            reviewer = GrokBuildReviewer(
+                executable, version="1.0.5", grok_home=scratch
+            )
+            with self.assertRaises(GrokUnsafeConfigurationError) as caught:
+                reviewer.review(cwd=root, prompt="review", timeout=10.0)
+            self.assertFalse(
+                invoked_marker.exists(),
+                "the model was invoked even though the project-scope "
+                "isolation probe never produced a usable report",
+            )
+        self.assertEqual(caught.exception.reason, "project-scope-probe-failed")
+        self.assertFalse((root / ".grok-cache").exists())
 
 
 def grok_finding(**overrides: object) -> dict[str, object]:

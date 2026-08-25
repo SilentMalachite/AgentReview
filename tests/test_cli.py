@@ -1149,6 +1149,414 @@ class NeutralReviewerErrorTests(unittest.TestCase):
         self.assertTrue(issubclass(ClaudeInvocationError, ReviewerInvocationError))
 
 
+def _report(**overrides: object) -> str:
+    """A `grok inspect --json` report with every required field empty.
+
+    Mirrors tests/test_grok_reviewer.py's `base_inspect`; kept local so the
+    CLI-facing reason assertions here do not depend on that module.
+    """
+    payload: dict[str, object] = {
+        "hooks": [],
+        "plugins": [],
+        "marketplaces": [],
+        "mcpServers": [],
+        "lspServers": [],
+        "projectInstructions": [],
+        "permissions": {"sources": []},
+    }
+    payload.update(overrides)
+    return json.dumps(payload)
+
+
+class FailureReasonRenderingTests(unittest.TestCase):
+    """The CLI must let an operator tell fail-closed refusals apart.
+
+    Every reviewer failure is reported by exception TYPE, with a fixed
+    sentence and never the exception's own message (which can quote a
+    configuration key, a flag name, or probe output). That is the right
+    default, but on its own it made two very different refusals identical on
+    stderr: an installed Grok CLI too old to document a required flag, and a
+    snapshot carrying live hooks or MCP servers past HOME isolation, both
+    printed only "reviewer safety capabilities are unavailable". The first
+    means "upgrade the CLI"; the second means "the code under review is
+    trying to configure the reviewer". `reason=` is the narrow, content-free
+    channel that restores the distinction.
+    """
+
+    def _stderr_for(self, error: BaseException) -> tuple[int, str]:
+        stderr = io.StringIO()
+        with mock.patch(
+            "agent_review.cli.run_review", side_effect=error
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            stderr
+        ):
+            code = main(["quick", "--repo", "."])
+        return code, stderr.getvalue()
+
+    def test_missing_capability_is_distinguishable_from_a_config_leak(
+        self,
+    ) -> None:
+        from agent_review.grok_reviewer import (
+            GrokCapabilityError,
+            _require_isolated_configuration,
+        )
+
+        _, missing_flag = self._stderr_for(
+            GrokCapabilityError("PRIVATE body", reason="missing-capabilities")
+        )
+        leaked = _report(hooks=[{"PRIVATE": "hook body"}])
+        with self.assertRaises(Exception) as caught:
+            _require_isolated_configuration(leaked, scope="project")
+        _, config_leak = self._stderr_for(caught.exception)
+
+        self.assertEqual(
+            missing_flag,
+            "agent-review: reviewer safety capabilities are unavailable; "
+            "reason=missing-capabilities\n",
+        )
+        self.assertEqual(
+            config_leak,
+            "agent-review: reviewer safety capabilities are unavailable; "
+            "reason=project-scope-config-hooks\n",
+        )
+        self.assertNotEqual(missing_flag, config_leak)
+
+    def test_home_and_project_scope_leaks_are_distinguishable(self) -> None:
+        from agent_review.grok_reviewer import _require_isolated_configuration
+
+        rendered = []
+        for scope in ("home", "project"):
+            with self.assertRaises(Exception) as caught:
+                _require_isolated_configuration(
+                    _report(projectInstructions=[{"path": "/PRIVATE/AGENTS.md"}]),
+                    scope=scope,
+                )
+            rendered.append(self._stderr_for(caught.exception)[1])
+
+        self.assertIn("reason=home-scope-config-projectinstructions", rendered[0])
+        self.assertIn(
+            "reason=project-scope-config-projectinstructions", rendered[1]
+        )
+        self.assertNotEqual(rendered[0], rendered[1])
+
+    def test_every_leaking_field_is_named(self) -> None:
+        from agent_review.grok_reviewer import _require_isolated_configuration
+
+        with self.assertRaises(Exception) as caught:
+            _require_isolated_configuration(
+                _report(
+                    hooks=[{"PRIVATE": 1}],
+                    mcpServers=[{"PRIVATE": 2}],
+                    permissions={"sources": [{"PRIVATE": 3}]},
+                ),
+                scope="project",
+            )
+        _, rendered = self._stderr_for(caught.exception)
+        self.assertIn(
+            "reason=project-scope-config-hooks"
+            "+project-scope-config-mcpservers"
+            "+project-scope-config-permissions-sources",
+            rendered,
+        )
+
+    def test_an_absent_field_is_distinguishable_from_a_populated_one(
+        self,
+    ) -> None:
+        # Both fail closed, but they are different faults: an absent field
+        # means the report shape changed (a renamed key, an older/newer CLI),
+        # a populated one means real configuration survived isolation.
+        from agent_review.grok_reviewer import _require_isolated_configuration
+
+        payload = json.loads(_report())
+        payload.pop("mcpServers")
+        with self.assertRaises(Exception) as caught:
+            _require_isolated_configuration(json.dumps(payload), scope="home")
+        _, rendered = self._stderr_for(caught.exception)
+        self.assertIn("reason=home-scope-absent-mcpservers", rendered)
+
+    def test_reason_never_carries_report_contents(self) -> None:
+        from agent_review.grok_reviewer import _require_isolated_configuration
+
+        with self.assertRaises(Exception) as caught:
+            _require_isolated_configuration(
+                _report(
+                    hooks=[
+                        {"command": "/secret/path/exfiltrate.sh TOKEN-123"}
+                    ] * 7
+                ),
+                scope="project",
+            )
+        error = caught.exception
+        error.__cause__ = RuntimeError("PRIVATE cause /secret/path")
+        error.__context__ = RuntimeError("TOKEN-123 context")
+        _, rendered = self._stderr_for(error)
+
+        self.assertIn("reason=project-scope-config-hooks", rendered)
+        for secret in ("/secret/path", "TOKEN-123", "exfiltrate", "=7"):
+            self.assertNotIn(secret, rendered)
+
+    def test_reason_renderer_revalidates_untrusted_values(self) -> None:
+        # `reason` is written only by this package, but the renderer must not
+        # rely on that: it re-validates every element and drops anything that
+        # is not a bare lowercase slug, so this channel cannot become a leak
+        # if a future caller ever populates it from untrusted input.
+        from agent_review.reviewer import ReviewerCapabilityError
+
+        unsafe = (
+            "/secret/path",
+            "TOKEN-123",
+            "reason with spaces",
+            "Uppercase",
+            "trailing\nnewline",
+            "a" * 65,
+            "",
+            "9-leading-digit",
+            "hooks=7",
+        )
+        for value in unsafe:
+            with self.subTest(reason=value):
+                _, rendered = self._stderr_for(
+                    ReviewerCapabilityError("PRIVATE body", reason=value)
+                )
+                self.assertEqual(
+                    rendered,
+                    "agent-review: reviewer safety capabilities are "
+                    "unavailable\n",
+                )
+
+    def test_reason_renderer_drops_only_the_unsafe_elements(self) -> None:
+        from agent_review.reviewer import ReviewerCapabilityError
+
+        _, rendered = self._stderr_for(
+            ReviewerCapabilityError(
+                "PRIVATE body", reason="project-scope-config-hooks,/secret/path"
+            )
+        )
+        self.assertEqual(
+            rendered,
+            "agent-review: reviewer safety capabilities are unavailable; "
+            "reason=project-scope-config-hooks\n",
+        )
+
+    def test_reason_is_bounded(self) -> None:
+        from agent_review.reviewer import ReviewerCapabilityError
+
+        _, rendered = self._stderr_for(
+            ReviewerCapabilityError(
+                "PRIVATE body", reason=",".join(f"slug-{index}" for index in range(64))
+            )
+        )
+        self.assertLessEqual(len(rendered), 400)
+        self.assertIn("slug-0", rendered)
+        self.assertNotIn("slug-63", rendered)
+
+    def test_errors_without_a_reason_keep_the_exact_legacy_output(self) -> None:
+        from agent_review.reviewer import ReviewerCapabilityError
+
+        code, rendered = self._stderr_for(ReviewerCapabilityError("PRIVATE body"))
+        self.assertEqual(code, 4)
+        self.assertEqual(
+            rendered,
+            "agent-review: reviewer safety capabilities are unavailable\n",
+        )
+        self.assertNotIn(";", rendered)
+
+    def test_reason_and_process_diagnostic_render_together(self) -> None:
+        from agent_review.reviewer import ReviewerCapabilityError
+
+        _, rendered = self._stderr_for(
+            ReviewerCapabilityError(
+                "PRIVATE body",
+                reason="home-scope-probe-failed",
+                diagnostic=ProcessDiagnostic(
+                    exit_code=3, stdout_bytes=0, stderr_bytes=91
+                ),
+            )
+        )
+        self.assertEqual(
+            rendered,
+            "agent-review: reviewer safety capabilities are unavailable; "
+            "reason=home-scope-probe-failed, exit_code=3, stdout_bytes=0, "
+            "stderr_bytes=91\n",
+        )
+
+
+class AuthenticationProbeReportingTests(unittest.TestCase):
+    def test_a_backend_probe_failure_is_not_reported_as_bad_credentials(
+        self,
+    ) -> None:
+        # SPEC.md Sec 15.3 item 1: Grok's preflight has no machine-readable
+        # token check. `grok models` exits 0 whether or not the user is
+        # authenticated, so a failure of that probe is a failure of the
+        # PROBE - a non-zero exit, an empty listing, a network fault - and
+        # not proof of an invalid credential. Calling it "authentication
+        # failed" sends an operator to re-login over an unrelated fault.
+        from agent_review.grok_reviewer import GrokAuthenticationError
+
+        stderr = io.StringIO()
+        with mock.patch(
+            "agent_review.cli.run_review",
+            side_effect=GrokAuthenticationError(
+                "PRIVATE body", reason="auth-probe-failed"
+            ),
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            stderr
+        ):
+            code = main(["quick", "--repo", "."])
+
+        self.assertEqual(code, 4)
+        self.assertEqual(
+            stderr.getvalue(),
+            "agent-review: reviewer authentication probe failed; "
+            "reason=auth-probe-failed\n",
+        )
+
+    def test_claude_still_reports_a_verified_authentication_failure(
+        self,
+    ) -> None:
+        # Claude Code DOES have a machine-readable check
+        # (`claude auth status --json`), so its wording is unchanged: there
+        # the failure really is authentication, not an inconclusive probe.
+        stderr = io.StringIO()
+        with mock.patch(
+            "agent_review.cli.run_review",
+            side_effect=ClaudeAuthenticationError("PRIVATE body"),
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            stderr
+        ):
+            code = main(["quick", "--repo", "."])
+
+        self.assertEqual(code, 4)
+        self.assertEqual(
+            stderr.getvalue(), "agent-review: Claude Code authentication failed\n"
+        )
+
+    def test_an_empty_model_listing_is_distinguishable_from_a_failed_probe(
+        self,
+    ) -> None:
+        from agent_review.grok_reviewer import GrokAuthenticationError
+
+        rendered = []
+        for reason in ("auth-probe-failed", "auth-probe-empty-model-listing"):
+            stderr = io.StringIO()
+            with mock.patch(
+                "agent_review.cli.run_review",
+                side_effect=GrokAuthenticationError("PRIVATE", reason=reason),
+            ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+                stderr
+            ):
+                main(["quick", "--repo", "."])
+            rendered.append(stderr.getvalue())
+        self.assertNotEqual(rendered[0], rendered[1])
+        self.assertIn("reason=auth-probe-empty-model-listing", rendered[1])
+
+
+class InvalidOutputReportingTests(unittest.TestCase):
+    """SPEC.md Sec 15.3 item 5: a Grok response that stops without reporting
+    a completed turn - turn exhaustion under `--max-turns 8` being one
+    possible cause - is rejected as invalid output (exit 5), the same code
+    as any other malformed response. The rejection stays exactly as strict:
+    no new `stopReason` is accepted. What the operator gains is that
+    "stopped early" is separable from "the bytes were not usable JSON", and
+    that the stop reason the CLI reported is visible.
+
+    These tests assert the value is PASSED THROUGH, never interpreted. Only
+    `"end_turn"` has been measured against a real Grok Build response, so
+    `"max_turns"` below is a synthetic placeholder standing in for whatever
+    the CLI actually reports - matching the note on
+    tests/test_grok_reviewer.py's `test_non_end_turn_stop_reason_fails_closed`.
+    Nothing may depend on that spelling being real: the exit code, the
+    message, and the `reason=` slug must be identical for any value.
+    """
+
+    def _stderr_for_stdout(self, stdout: str) -> tuple[int, str]:
+        from agent_review.grok_reviewer import parse_grok_output
+
+        with self.assertRaises(Exception) as caught:
+            parse_grok_output(stdout)
+        stderr = io.StringIO()
+        with mock.patch(
+            "agent_review.cli.run_review", side_effect=caught.exception
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            stderr
+        ):
+            code = main(["quick", "--repo", "."])
+        return code, stderr.getvalue()
+
+    def test_the_reported_stop_reason_is_passed_through(self) -> None:
+        code, rendered = self._stderr_for_stdout(
+            json.dumps(
+                {"stopReason": "max_turns", "structuredOutput": {"findings": []}}
+            )
+        )
+        self.assertEqual(code, 5)
+        self.assertEqual(
+            rendered,
+            "agent-review: reviewer output was invalid; "
+            "reason=output-stop-reason-not-end-turn, "
+            "stdout_subtype=max_turns\n",
+        )
+
+    def test_an_unknown_stop_reason_changes_nothing_but_the_subtype(
+        self,
+    ) -> None:
+        # The guarantee that keeps the pass-through honest: AgentReview does
+        # not know Grok's `stopReason` vocabulary, so no value may select a
+        # different exit code, message, or reason slug than any other. Only
+        # the appended `stdout_subtype=` differs.
+        outcomes = []
+        for value in ("max_turns", "refusal", "tool_error", "wholly_unknown_v9"):
+            code, rendered = self._stderr_for_stdout(
+                json.dumps(
+                    {"stopReason": value, "structuredOutput": {"findings": []}}
+                )
+            )
+            self.assertEqual(code, 5)
+            self.assertIn(f"stdout_subtype={value}", rendered)
+            outcomes.append(rendered.replace(f", stdout_subtype={value}", ""))
+        self.assertEqual(len(set(outcomes)), 1, outcomes)
+
+    def test_malformed_output_is_distinguishable_from_a_stop_reason(
+        self,
+    ) -> None:
+        _, truncated = self._stderr_for_stdout("{not json")
+        _, exhausted = self._stderr_for_stdout(
+            json.dumps(
+                {"stopReason": "max_turns", "structuredOutput": {"findings": []}}
+            )
+        )
+        self.assertIn("reason=output-not-unambiguous-json", truncated)
+        self.assertNotIn("stdout_subtype", truncated)
+        self.assertNotEqual(truncated, exhausted)
+
+    def test_an_unsafe_stop_reason_value_is_never_surfaced(self) -> None:
+        # A `stopReason` is CLI-controlled, but it is still untrusted input
+        # reaching a terminal. Anything that is not already a bare lowercase
+        # identifier is dropped rather than sanitized into printability.
+        for value in (
+            "refused: /secret/path TOKEN-123",
+            "MaxTurns",
+            "max-turns\nagent-review: forged line",
+            42,
+            None,
+            ["max_turns"],
+        ):
+            with self.subTest(stop_reason=value):
+                _, rendered = self._stderr_for_stdout(
+                    json.dumps(
+                        {
+                            "stopReason": value,
+                            "structuredOutput": {"findings": []},
+                        }
+                    )
+                )
+                self.assertEqual(
+                    rendered,
+                    "agent-review: reviewer output was invalid; "
+                    "reason=output-stop-reason-not-end-turn\n",
+                )
+
+
 class ReviewerSelectionTests(unittest.TestCase):
     def _captured_request(self, argv: list[str]):
         captured: dict[str, object] = {}

@@ -306,6 +306,32 @@ exit code `4` と `5` は、選択した `--reviewer` によらず同じ形で�
 discovery、認証、capability、起動、timeout、interrupt、platform、structured output の失敗は、
 Claude Code の同種の失敗と同じ code、同じ安全な診断フィールドで報告されます。
 
+性質の異なる複数の拒否が 1 つの exit code と 1 つの固定文を共有するため、reviewer の失敗では
+どの段階が拒否したかを示す content-free な `reason=` slug も表示します。
+`reviewer safety capabilities are unavailable` の背後にある、対処がまったく異なる 2 つの
+ケースは、これで区別します。
+
+| `reason=` | 実際に起きたこと | 対処 |
+| --- | --- | --- |
+| `missing-capabilities` | インストール済み reviewer CLI の `--help` に、safety contract が要求する flag が記載されていません。 | reviewer CLI を更新または再インストールし、`grok --help` を確認します。 |
+| `version-probe-failed`、`help-probe-failed`、`home-scope-probe-failed`、`project-scope-probe-failed` | preflight probe が正常に完了しませんでした（非ゼロ終了、timeout、利用不能な出力）。併記される `exit_code` を確認します。 | 同じ環境で CLI を手動実行して確認します。 |
+| `home-scope-config-<field>` | このマシン側の設定が `HOME` 隔離を通過しました（例 `home-scope-config-hooks`）。 | マシン自身の reviewer 設定を調査し、原因を把握するまで再実行しません。 |
+| `project-scope-config-<field>` | snapshot 自体が reviewer に読み込ませる設定を持っています（例: 仕込まれた `AGENTS.md` による `project-scope-config-projectinstructions`）。**レビュー対象コードが自らの reviewer を設定しようとしている、として扱ってください。** | 再実行前に対象ブランチを検査します。prompt がディスクに書かれる前、model が呼ばれる前に拒否されています。 |
+| `home-scope-absent-<field>`、`project-scope-absent-<field>` | 隔離の証明に必要なフィールドが report に存在しません。CLI の report 形状が変わっています。 | reviewer CLI のバージョンをサポート対象と照合します。 |
+| `auth-probe-failed`、`auth-probe-empty-model-listing` | `reviewer authentication probe failed` として報告されます。Grok Build ではこの probe がトークン有効性を検証できないため、認証情報が不正である証拠にはなりません。 | まずネットワークと CLI の健全性を、次に認証情報を確認します。 |
+| `output-stop-reason-not-end-turn` | exit `5`。reviewer が turn の完了を報告せずに停止したため、応答を拒否しました。出力破損や非 JSON 応答（`output-not-unambiguous-json`）とは別の障害です。 | 併記される `stdout_subtype=` があれば、お使いの Grok Build のドキュメントで意味を確認してください。turn 枯渇（`--max-turns 8`）は原因の 1 つですが、拒否や tool エラーの可能性もあります。 |
+
+複数フィールドが漏れた場合、slug は `+` で連結して同時に表示されます。slug の語彙は
+AgentReview 自身が持つ固定のものであり、表示前に CLI が再検証するため、ファイル内容、パス、
+件数、reviewer の出力を運ぶことはありません。
+
+`stdout_subtype=` は性質が異なるため、その前提で読んでください。`reason=` と違い、これは
+**reviewer CLI が選んだ値**であり、bare な小文字識別子である場合にのみそのまま通過させます。
+AgentReview は Grok Build の `stopReason` の語彙を把握していません（実応答に対して測定できて
+いるのは `"end_turn"` のみです）。したがって値の意味を検証も対応づけもしません。診断結果では
+なく、調べるための手がかりとして扱ってください。Claude Code の失敗で表示される
+`stdout_subtype=` も同様です。
+
 ## v0.1 の制約
 
 - reviewer はローカル Claude Code のみです。

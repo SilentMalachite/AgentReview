@@ -194,8 +194,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise AssertionError("unreachable command")
         _print_success(paths, state)
         return 0
-    except ReviewerOutputError:
-        _print_error("reviewer output was invalid")
+    except ReviewerOutputError as error:
+        _print_error("reviewer output was invalid" + _render_diagnostic(error))
         return 5
     except ReviewerInterruptedError as error:
         _print_error(
@@ -240,7 +240,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 4
     except ReviewerAuthenticationError as error:
-        _print_error("reviewer authentication failed" + _render_diagnostic(error))
+        # Deliberately "probe failed", not "authentication failed". Claude
+        # Code has a machine-readable check and is reported precisely by the
+        # ClaudeAuthenticationError branch above; this generic branch is
+        # reached by backends whose preflight can only prove the CLI runs
+        # and lists models (SPEC.md Sec 15.3 item 1). A non-zero exit, empty
+        # listing, or network failure there is not evidence of a bad
+        # credential, and naming it "authentication failed" sends an
+        # operator to re-login over what may be an unrelated fault.
+        _print_error(
+            "reviewer authentication probe failed" + _render_diagnostic(error)
+        )
         return 4
     except ReviewerCapabilityError as error:
         _print_error(
@@ -401,14 +411,62 @@ def _render_reason(error: BaseException) -> str:
 
 
 _DIAGNOSTIC_SUBTYPE = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
+# One reason slug. A single failure may name several (a snapshot leaking both
+# hooks and MCP servers), joined by commas; each element is validated
+# independently and any element that does not fit is dropped rather than
+# printed, so a malformed value can never carry content onto stderr.
+_DIAGNOSTIC_REASON = re.compile(r"\A[a-z][a-z0-9-]{0,63}\Z")
+_MAX_RENDERED_REASONS = 16
+
+
+def _render_failure_reason(error: BaseException) -> str:
+    """Render a reviewer failure's content-free `reason`, if it has one.
+
+    Distinct from `_render_reason` below, which renders the exception TYPE
+    NAME for snapshot/artifact gate failures. Both print under a `reason=`
+    key but they are never reachable from the same `except` branch, and the
+    message each is appended to says which gate refused.
+
+    The CLI deliberately never prints a reviewer exception's message: it can
+    quote configuration keys, flag names, or probe output. That left every
+    failure of one exception type indistinguishable - a Grok CLI too old to
+    document `--sandbox` and a snapshot carrying live hooks past isolation
+    both printed only "reviewer safety capabilities are unavailable", which
+    an operator cannot act on. `reason` is the narrow, fixed-vocabulary
+    channel that restores the distinction; this renderer re-validates every
+    element against `_DIAGNOSTIC_REASON` rather than trusting the raiser, so
+    the guarantee holds structurally and not by convention.
+    """
+    reason = getattr(error, "reason", None)
+    if type(reason) is not str or not reason:
+        return ""
+    accepted = [
+        element
+        for element in reason.split(",")[:_MAX_RENDERED_REASONS]
+        if _DIAGNOSTIC_REASON.fullmatch(element) is not None
+    ]
+    if not accepted:
+        return ""
+    return "reason=" + "+".join(accepted)
 
 
 def _render_diagnostic(error: BaseException) -> str:
+    """Render the content-free failure context: `reason`, then process fields.
+
+    `reason` names WHICH step refused; the `ProcessDiagnostic` fields
+    describe HOW the process behaved. Either may be absent, and the joined
+    result stays empty when both are, preserving the exact legacy output for
+    errors that carry neither.
+    """
+    fields: list[str] = []
+    rendered_reason = _render_failure_reason(error)
+    if rendered_reason:
+        fields.append(rendered_reason)
+
     diagnostic = getattr(error, "diagnostic", None)
     if type(diagnostic) is not ProcessDiagnostic:
-        return ""
+        return ("; " + ", ".join(fields)) if fields else ""
 
-    fields: list[str] = []
     exit_code = diagnostic.exit_code
     if (
         type(exit_code) is int

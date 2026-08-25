@@ -116,13 +116,28 @@ class ProcessDiagnostic:
 
 
 class ReviewerError(RuntimeError):
-    """Base class for reviewer boundary failures."""
+    """Base class for reviewer boundary failures.
+
+    ``reason`` is a short, content-free identifier naming *which* preflight
+    or invocation step failed - never why in terms of the inspected data.
+    It exists so an operator can tell two failures apart at the CLI without
+    the CLI ever printing the exception message, which may quote a required
+    configuration key, a flag name, or other detail this project's threat
+    model keeps off stderr. Values are drawn from a fixed vocabulary this
+    package writes itself (see ``grok_reviewer``'s ``_REASON_*`` constants);
+    the CLI re-validates the shape before rendering, so a value that ever
+    came from elsewhere still cannot smuggle content out.
+    """
 
     def __init__(
-        self, *args: object, diagnostic: ProcessDiagnostic | None = None
+        self,
+        *args: object,
+        diagnostic: ProcessDiagnostic | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(*args)
         self.diagnostic = diagnostic
+        self.reason = reason
 
 
 class ReviewerExecutableNotFound(ReviewerError):
@@ -147,8 +162,9 @@ class ReviewerInvocationError(ReviewerError):
         reported_subtype: str | None = None,
         api_error_status: int | None = None,
         diagnostic: ProcessDiagnostic | None = None,
+        reason: str | None = None,
     ) -> None:
-        super().__init__(message, diagnostic=diagnostic)
+        super().__init__(message, diagnostic=diagnostic, reason=reason)
         self.reported_subtype = reported_subtype
         self.api_error_status = api_error_status
 
@@ -275,7 +291,17 @@ def _run_probe(
     env: dict[str, str] | None = None,
     interrupt_type: type[ReviewerError] | None = None,
     cwd: Path | None = None,
+    reason: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run one preflight probe, failing closed.
+
+    ``reason`` is an optional content-free identifier attached to every
+    failure this function raises, so a caller running several probes of the
+    same ``error_type`` (Grok's discovery runs four) stays distinguishable
+    at the CLI without any probe output reaching stderr. It is deliberately
+    NOT attached to the interrupt path: an interrupt is the operator's own
+    Ctrl-C, not a property of the probe that was running.
+    """
     timed_out = False
     interrupted = False
     os_diagnostic: str | None = None
@@ -295,7 +321,8 @@ def _run_probe(
         os_diagnostic = _safe_os_error(error)
     if os_diagnostic is not None:
         raise error_type(
-            f"{provider} {stage} could not execute: {os_diagnostic}"
+            f"{provider} {stage} could not execute: {os_diagnostic}",
+            reason=reason,
         )
     assert process is not None
 
@@ -308,7 +335,7 @@ def _run_probe(
         _stop_process_group(process)
         interrupted = True
     if timed_out:
-        raise error_type(f"{provider} {stage} timed out")
+        raise error_type(f"{provider} {stage} timed out", reason=reason)
     if interrupted:
         raise (interrupt_type or ClaudeInterruptedError)(
             f"{provider} {stage} was interrupted"
@@ -321,10 +348,13 @@ def _run_probe(
                 stdout_bytes=len(stdout),
                 stderr_bytes=len(stderr),
             ),
+            reason=reason,
         )
     stdout_valid, decoded_stdout = _strict_utf8_decode(stdout)
     if not stdout_valid:
-        raise error_type(f"{provider} {stage} stdout was not valid UTF-8")
+        raise error_type(
+            f"{provider} {stage} stdout was not valid UTF-8", reason=reason
+        )
     return subprocess.CompletedProcess(
         args=command,
         returncode=process.returncode,

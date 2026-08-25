@@ -362,6 +362,32 @@ a Grok Build discovery, authentication, capability, launch, timeout, interrupt, 
 structured-output failure is reported through the same codes and the same safe diagnostic
 fields as the equivalent Claude Code failure.
 
+Because several very different refusals share a single exit code and a single fixed sentence,
+a reviewer failure also prints a content-free `reason=` slug naming which step refused. This is
+how you tell apart the two most consequential cases behind
+`reviewer safety capabilities are unavailable`:
+
+| `reason=` | What actually happened | What to do |
+| --- | --- | --- |
+| `missing-capabilities` | The installed reviewer CLI's `--help` does not document a flag the safety contract requires. | Upgrade or reinstall the reviewer CLI, then check `grok --help`. |
+| `version-probe-failed`, `help-probe-failed`, `home-scope-probe-failed`, `project-scope-probe-failed` | A preflight probe did not run cleanly (non-zero exit, timeout, or unusable output). Check the accompanying `exit_code`. | Confirm the CLI runs by hand in the same environment. |
+| `home-scope-config-<field>` | Configuration survived `HOME` isolation on this machine — e.g. `home-scope-config-hooks`. | Investigate the machine's own reviewer configuration; do not re-run until it is understood. |
+| `project-scope-config-<field>` | The snapshot itself carries configuration the reviewer would load — e.g. `project-scope-config-projectinstructions` from a planted `AGENTS.md`. **Treat the code under review as attempting to configure its own reviewer.** | Inspect the branch under review before re-running. The review was refused before any prompt was written to disk and before any model was invoked. |
+| `home-scope-absent-<field>`, `project-scope-absent-<field>` | A field required to prove isolation was missing from the report — the CLI's report shape changed. | Check the reviewer CLI version against the supported one. |
+| `auth-probe-failed`, `auth-probe-empty-model-listing` | Reported as `reviewer authentication probe failed`. For Grok Build this probe cannot verify token validity at all, so this is not proof of a bad credential. | Check network and CLI health first, credentials second. |
+| `output-stop-reason-not-end-turn` | Exit `5`. The reviewer stopped without reporting a completed turn, so the response was rejected. This is a different fault from corrupt or non-JSON output, which reports `output-not-unambiguous-json`. | Read the appended `stdout_subtype=`, if present, and check it against your Grok Build version's own documentation. Turn exhaustion (`--max-turns 8`) is one possible cause; a refusal or a tool error is another. |
+
+Several slugs may appear at once, joined by `+`, when more than one field leaked. The slug
+vocabulary is fixed and written by AgentReview itself, and the CLI re-validates it before
+printing, so it never carries file contents, paths, entry counts, or reviewer output.
+
+`stdout_subtype=` is different in kind and should be read with that in mind: unlike `reason=`,
+it is a value **the reviewer CLI chose**, passed through only if it is already a bare lowercase
+identifier. AgentReview does not know the vocabulary Grok Build uses for `stopReason` — only
+`"end_turn"` has been measured against a real response — so it neither validates the value's
+meaning nor maps it to a cause. Treat it as a lead to look up, not as a diagnosis. The same is
+true of the `stdout_subtype=` reported for a Claude Code failure.
+
 ## v0.1 limitations
 
 - The reviewer is a local Claude Code only.

@@ -306,6 +306,24 @@ AgentReview must produce useful errors for at least:
 
 Reviewer failure must not damage the working tree.
 
+Every reviewer error is reported by exception type as one fixed sentence; the exception's own
+message is never printed, because it may quote a configuration key, a flag name, or probe output.
+Two content-free channels are appended when available, in this order, so that a fail-closed
+refusal is still actionable:
+
+- `reason=<slug>` — which preflight or invocation step refused, drawn from a fixed vocabulary
+  AgentReview writes itself (`missing-capabilities`, `project-scope-config-hooks`,
+  `auth-probe-failed`, ...). A single failure may name several slugs, joined by `+`. The CLI
+  re-validates every slug against a bare-lowercase-identifier shape and drops anything else, so
+  this channel cannot carry inspected data, paths, counts, or model output.
+- the process diagnostic fields (`exit_code`, `stdout_bytes`, `stderr_bytes`, `stdout_subtype`,
+  `api_error_status`), each independently range-checked before rendering.
+
+An error carrying neither renders exactly as its fixed sentence. The distinction `reason` exists
+to preserve is specifically between "the installed reviewer CLI cannot prove the safety contract"
+and "the code under review is carrying configuration that survived isolation" — both fail closed
+as the same exception type, but they call for completely different operator responses.
+
 ## 10. Review Artifact
 
 The JSON artifact is the canonical machine-readable record. A deterministic Markdown rendering is created for humans.
@@ -542,7 +560,12 @@ verified:
    is authenticated; there is no Grok equivalent of `claude auth status --json`. The preflight
    can therefore only prove that the CLI runs and lists models — it cannot verify token
    validity. An expired or revoked credential is not caught before invocation; it surfaces at
-   invocation time as a fail-closed error, not before.
+   invocation time as a fail-closed error, not before. Because the check is inconclusive by
+   construction, a failure of it is reported as **`reviewer authentication probe failed`**, not
+   "authentication failed": a non-zero exit, an empty model listing, or a network fault at this
+   step is a failure of the probe and is not evidence of a bad credential, and the two causes are
+   separated by `reason=auth-probe-failed` vs `reason=auth-probe-empty-model-listing`. Claude
+   Code, which does have a machine-readable check, keeps its stronger wording.
 2. **Grok-bundled skills and agents cannot be gated.** Under full `HOME` isolation,
    `grok inspect --json` still reports 22 skills and 3 agents. Both are shipped with the Grok
    Build vendor distribution (loaded from `GROK_HOME`'s own `bundled/` directory) rather than
@@ -566,16 +589,32 @@ verified:
    from a file outside the snapshot was refused — Grok's own response stated it could not
    execute shell commands or access files outside the review scope — and the canary value never
    appeared anywhere in the raw output.
-5. **Grok is turn-bounded where Claude is not, and turn exhaustion surfaces as a generic
-   invalid-output error rather than a distinct turn-limit signal.** `build_grok_command()` always
-   passes `--max-turns 8`; Claude Code's command emits no `--max-turns` and is bounded only by the
-   invocation timeout, so the same input can be reviewed to materially different depth depending
-   on backend. If a deep Grok review exhausts its 8 turns while the process still exits `0`,
-   `parse_grok_output` observes `stopReason != "end_turn"` and raises `GrokOutputError`, which the
-   CLI reports as exit code `5` ("reviewer output was invalid") — the same code used for any other
-   malformed-output case, not a signal that the cause was turn exhaustion. Claude Code's equivalent
-   event (`error_max_turns`) is instead a `ClaudeInvocationError` mapped to exit code `4` ("Claude
-   Code turn limit reached"), a distinct and more specific signal that Grok does not have.
+5. **Grok is turn-bounded where Claude is not, and turn exhaustion shares an exit code with any
+   other malformed output.** `build_grok_command()` always passes `--max-turns 8`; Claude Code's
+   command emits no `--max-turns` and is bounded only by the invocation timeout, so the same input
+   can be reviewed to materially different depth depending on backend. If a deep Grok review
+   exhausts its 8 turns while the process still exits `0`, `parse_grok_output` observes
+   `stopReason != "end_turn"` and raises `GrokOutputError`, which the CLI reports as exit code `5`
+   ("reviewer output was invalid") — the same code used for any other malformed-output case.
+   Claude Code's equivalent event (`error_max_turns`) is instead a `ClaudeInvocationError` mapped
+   to exit code `4` ("Claude Code turn limit reached"), a distinct exit code Grok does not have.
+   The *exit code* remains undifferentiated, and turn exhaustion is still not something
+   AgentReview can positively identify. What changed is only that the rejection is no longer
+   opaque: it carries `reason=output-stop-reason-not-end-turn`, which separates "stopped early"
+   from "output was truncated or not JSON" (`output-not-unambiguous-json`), plus the observed
+   value as `stdout_subtype=<stopReason>` whenever that value is already a bare lowercase
+   identifier. That value is **passed through, not interpreted**: no `stopReason` other than
+   `"end_turn"` has ever been measured against a real Grok Build response, so AgentReview does
+   not know which spelling turn exhaustion produces, and does not claim one. An operator reads
+   it as a lead to check against their CLI's own documentation. A value that does not fit the
+   content-free shape is dropped rather than sanitized, and no `stopReason` other than
+   `"end_turn"` is accepted.
+
+   Note that `stdout_subtype` is, by construction, a value the reviewer process chose, admitted
+   on shape alone. This matches how Claude Code's `subtype` is already handled: AgentReview
+   distinguishes an *observed* subtype (shape-checked, shown to the operator) from a *reported*
+   one (allowlisted, and the only kind allowed to select an error message). Neither backend lets
+   a reviewer-chosen value change AgentReview's behavior — only what an operator sees.
 6. **`--timeout` no longer bounds a Grok review's entire wall-clock.** Before the real invocation,
    `GrokBuildReviewer.review()` reruns the `grok inspect --json` isolation check from the snapshot
    root itself, under its own fixed, bounded `_PROJECT_SCOPE_PROBE_TIMEOUT` (10 seconds) —

@@ -7,6 +7,52 @@ This file records the notable changes to AgentReview.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- A content-free `reason=` slug on reviewer failures, so a fail-closed refusal says which step
+  refused. This separates the two cases that previously both printed only
+  `reviewer safety capabilities are unavailable`: a reviewer CLI whose `--help` is missing a
+  required flag (`reason=missing-capabilities`), and a snapshot carrying configuration that
+  survived isolation (`reason=project-scope-config-hooks` and friends, one slug per leaking
+  field, joined by `+`). The vocabulary is fixed and written by AgentReview itself, and the CLI
+  re-validates every slug before printing, so the channel cannot carry file contents, paths,
+  entry counts, or reviewer output
+- The observed `stopReason` on a rejected Grok envelope, surfaced as `stdout_subtype=` when it
+  is already a bare lowercase identifier. A response rejected for stopping early is now
+  distinguishable from a truncated or non-JSON one, and carries whatever stop reason the CLI
+  reported. AgentReview does not know Grok Build's `stopReason` vocabulary — only `"end_turn"`
+  has been measured — so the value is passed through, not interpreted: it is a lead for the
+  operator, not a diagnosis, and turn exhaustion is one possible cause among several. No new
+  `stopReason` value is accepted (SPEC.md Sec 15.3 item 5)
+- Tests that exercise `GrokBuildReviewer.review()` against a snapshot locked read-only by the
+  real `Snapshot.lock_read_only()`, matching what `workflow.py` actually hands the reviewer.
+  Every earlier Grok test passed a writable scratch directory, so a change making either
+  subprocess depend on writing into its working directory would have broken every real Grok
+  review while the suite stayed green
+- Tests that audit the staged `--prompt-file` from inside the reviewer process — mode, ownership,
+  link count, content, and the child's own argument vector — rather than inferring the `0600`
+  contract from the parent's argv
+
+### Changed
+
+- A backend whose preflight cannot verify token validity now reports
+  `reviewer authentication probe failed` rather than `reviewer authentication failed`. Grok
+  Build's `grok models` probe exits `0` whether or not the user is authenticated, so a failure
+  there is a failure of the probe — a non-zero exit, an empty listing, a network fault — and not
+  evidence of a bad credential. Claude Code, which has a machine-readable check, keeps its
+  stronger wording
+- `ReviewerOutputError` failures now print their content-free diagnostic fields, which exit
+  code `5` previously discarded entirely
+
+### Fixed
+
+- `_isolated_home_guarded` no longer honours a request from the isolated HOME's context manager
+  to suppress a body exception. `tempfile.TemporaryDirectory` never makes that request, but
+  honouring it was the one path on which a failed `review()` could return `None` to the workflow
+  instead of raising — a fail-open outcome in a fail-closed module
+
 ## [0.2.0] - 2026-08-25
 
 ### Added

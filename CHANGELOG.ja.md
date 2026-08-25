@@ -9,6 +9,49 @@ AgentReview の主要な変更を記録します。
 形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従い、バージョニングは
 [Semantic Versioning](https://semver.org/lang/ja/) に従います。
 
+## [Unreleased]
+
+### Added
+
+- reviewer の失敗に content-free な `reason=` slug を付与しました。fail-closed の拒否が
+  「どの段階で拒否したか」を示します。従来どちらも
+  `reviewer safety capabilities are unavailable` としか表示されなかった 2 つのケース、すなわち
+  必須 flag が `--help` に無い reviewer CLI（`reason=missing-capabilities`）と、隔離を通過した
+  設定を snapshot が持っている場合（`reason=project-scope-config-hooks` など、漏れたフィールド
+  ごとに 1 slug、`+` 連結）を区別できます。語彙は AgentReview 自身が持つ固定のもので、表示前に
+  CLI が再検証するため、ファイル内容、パス、件数、reviewer の出力を運ぶことはありません
+- 拒否された Grok envelope の観測 `stopReason` を、bare な小文字識別子である場合に限り
+  `stdout_subtype=` として表示します。早期停止で拒否された応答を、出力の切り捨てや非 JSON 応答
+  と区別でき、CLI が報告した stop reason をそのまま併記します。AgentReview は Grok Build の
+  `stopReason` の語彙を把握していないため（測定できているのは `"end_turn"` のみ）、値は解釈せず
+  そのまま通します。診断結果ではなく operator のための手がかりであり、turn 枯渇は複数ある原因の
+  1 つにすぎません。新たに受理される `stopReason` 値はありません（SPEC.md Sec 15.3 item 5）
+- 本番の `Snapshot.lock_read_only()` で読み取り専用にした snapshot に対して
+  `GrokBuildReviewer.review()` を実行するテストを追加しました。これは `workflow.py` が実際に
+  reviewer へ渡す状態と一致します。従来の Grok テストはすべて書き込み可能な一時ディレクトリを
+  渡していたため、いずれかの subprocess が作業ディレクトリへの書き込みを必要とする変更が
+  入っても、実際の Grok レビューが全滅する一方でテストは緑のままでした
+- staging された `--prompt-file` を reviewer プロセス側から検査するテストを追加しました
+  （mode、所有者、link 数、内容、子プロセス自身の argument vector）。親の argv から `0600`
+  契約を推測するのではなく、子プロセスで直接確認します
+
+### Changed
+
+- preflight がトークン有効性を検証できない backend の失敗は、
+  `reviewer authentication failed` ではなく `reviewer authentication probe failed` と報告します。
+  Grok Build の `grok models` probe は認証済みかどうかによらず `0` で終了するため、ここでの
+  失敗は probe の失敗（非ゼロ終了、空の listing、ネットワーク障害）であり、認証情報が不正である
+  証拠にはなりません。機械可読な検査を持つ Claude Code は従来の表現のままです
+- `ReviewerOutputError` の失敗でも content-free な診断フィールドを表示します。exit code `5`
+  では従来これらを完全に破棄していました
+
+### Fixed
+
+- `_isolated_home_guarded` が、隔離 HOME の context manager による body 例外の抑制要求に
+  従わないようにしました。`tempfile.TemporaryDirectory` がその要求を出すことはありませんが、
+  従っていた場合、失敗した `review()` が例外を送出せず workflow へ `None` を返す唯一の経路と
+  なっていました。fail-closed を旨とするモジュールにおける fail-open です
+
 ## [0.2.0] - 2026-08-25
 
 ### Added
