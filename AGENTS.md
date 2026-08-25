@@ -43,20 +43,36 @@ v0.1 implements only:
 
 Do NOT add other reviewer backends, consensus systems, web services, GUIs, or unrelated orchestration to v0.1.
 
-### v0.2 — Grok Build reviewer
+### v0.2 — Grok Build reviewer (implemented)
 
-After v0.1 is complete and stable, the next reviewer backend is **Grok Build**.
+v0.2 is implemented. `agent-review quick|milestone|deep` accepts `--reviewer {claude,grok}`,
+defaulting to `claude`. There is no automatic fallback between backends: an unavailable,
+unauthenticated, or unsafe reviewer selection fails closed, and Codex/the user must explicitly
+choose a different `--reviewer` and re-run.
 
-v0.2 should add:
-
-- Codex -> Grok Build review.
-- Local Grok Build CLI invocation in headless mode.
-- Structured reviewer output using Grok Build's machine-readable output capabilities, preferably JSON Schema constrained output when supported by the installed version.
-- The same `quick`, `milestone`, and `deep` review semantics used by Claude Code.
-- The same Codex-side independent verification contract.
-- Explicit reviewer selection without changing the meaning of existing Claude Code workflows.
+Grok Build (`GrokBuildReviewer`) reuses the same read-only snapshot, the same provider-neutral
+`ReviewerOutput` / `Finding` contract and validation, and the same Codex-side independent
+verification requirement as Claude Code. It runs under `--sandbox read-only` and
+`--permission-mode plan`, with an isolated `HOME` (and `GROK_HOME` pinned to the real Grok home
+for authentication), and fails closed before invocation if the installed CLI cannot prove its
+required capabilities and configuration isolation. See `SPEC.md` §15 for the full contract and
+its documented residual limitations (no machine-readable Grok auth check; Grok-bundled
+skills/agents cannot be gated; Grok's Cursor/Claude/Codex compatibility layers cannot be
+disabled outright, only starved of input via HOME isolation and snapshot exclusions;
+`--tools`/`--disallowed-tools` are not passed because their accepted value vocabulary is
+undocumented).
 
 Do NOT implement Gemini CLI support. Gemini CLI is not part of the planned AgentReview roadmap unless explicitly requested in a future specification.
+
+### Out of scope for v0.2 (do not add)
+
+Per the shared v0.2 implementation instructions, the following remain explicitly out of scope:
+automatic provider fallback; multi-reviewer consensus, voting, or score aggregation; reviewer
+race/parallel competition; auto-fix; auto-merge; a PR bot; a web UI, GUI, or IDE extension;
+telemetry/analytics; a cloud AgentReview service; a Gemini CLI reviewer; automatic merging of
+Grok and Claude results; provider quality ranking; a cost-optimization router; primary-agent
+detection; and a session-synchronization service. These may be reconsidered later, but only by
+an explicit future specification.
 
 Design extension points cleanly so Claude Code and Grok Build share the provider-neutral review contract while retaining provider-specific safety checks and invocation logic.
 

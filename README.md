@@ -58,6 +58,8 @@ auto-fix. There is no other provider, no multi-model consensus, no GUI, and no w
 - Git
 - A Claude Code CLI installed locally and runnable from `PATH`
 - An authenticated environment where `claude auth status --json` returns `loggedIn: true`
+- Optionally, a Grok Build CLI (`grok`) installed locally and runnable from `PATH`, in an
+  authenticated environment — required only when you pass `--reviewer grok`
 
 ## Installation
 
@@ -183,6 +185,24 @@ Use `quick` for a routine diff, `milestone` for a completed feature or implement
 repository. When the actual scope of the change is ambiguous, state `--range` and `--path`
 explicitly instead of relying on the defaults.
 
+### Selecting a reviewer backend
+
+Every review command accepts `--reviewer {claude,grok}`. It defaults to `claude`, so an existing
+invocation that never mentions `--reviewer` keeps using Claude Code exactly as before.
+
+```bash
+"${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick \
+  --repo "${AGENT_REVIEW_TARGET_REPO}" \
+  --range main..HEAD \
+  --reviewer grok
+```
+
+**There is no automatic fallback between reviewer backends.** If the selected reviewer is
+unavailable, unauthenticated, or cannot prove the safety capabilities AgentReview requires, the
+command stops with an explicit error instead of silently trying the other backend. Re-run with a
+different `--reviewer` value if you want to use the other one. See "Grok Build safety model"
+below for what Grok's fail-closed preflight does and does not prove.
+
 ## Safety model
 
 Before the review, AgentReview fingerprints the original repository's status, staged diff,
@@ -236,6 +256,37 @@ Before launching, it checks the Claude Code version, the required safety flags t
 fails closed rather than relaxing permissions in an environment where the required capabilities
 cannot be confirmed. The same applies when the platform capabilities that v0.1 needs for
 process-group control, snapshotting, and artifact durability cannot be confirmed.
+
+## Grok Build safety model
+
+When you pass `--reviewer grok`, Grok Build reviews the identical read-only snapshot used for
+Claude Code — the same exclusions, the same fingerprint-before/fingerprint-after check on the
+original working tree, and the same provider-neutral finding validation apply. Reviewer
+snapshots additionally withhold `.grok/` and `.cursor/` execution configuration, alongside the
+existing `.claude/`, `.codex/`, and `.agents/` exclusions, regardless of which reviewer you run.
+
+Grok Build is launched from a private, isolated home directory so it cannot see your machine's
+global configuration, skills, plugins, hooks, or MCP servers. AgentReview proves this by
+inspecting Grok's own configuration report before every review and refuses to start unless every
+one of those sources is provably empty. The review itself runs with tool execution and file
+edits unavailable to it; this was empirically confirmed by a probe that instructed Grok to read a
+file outside the snapshot, which it refused to do. Because the exact CLI flags this relies on
+belong to the installed Grok Build version and may change between releases, they are treated as
+an internal implementation detail rather than as a documented AgentReview interface.
+
+Two limitations apply and are recorded here rather than left implicit:
+
+- Grok Build has no machine-readable authentication check equivalent to Claude Code's
+  `claude auth status --json`. An expired or revoked credential is not caught by the preflight;
+  it surfaces as an error only when the review itself is attempted.
+- Grok ships its own bundled skills and agents. AgentReview cannot disable them, because they
+  come from the Grok Build vendor distribution rather than from your machine or from the code
+  under review, so the isolation check does not — and cannot — require them to be empty.
+
+Before launching, AgentReview also checks the installed `grok` CLI's version, that `--help`
+documents the capabilities this safety model depends on, and that the configuration-isolation
+check above passes. As with Claude Code, AgentReview fails closed rather than relaxing these
+checks when a required capability cannot be confirmed.
 
 ## Artifacts, verification, and finalization
 
@@ -302,6 +353,11 @@ the findings, and the validation state. Passing that absolute JSON path to the n
 `verify` or `finalize` re-renders a missing or mismatched Markdown on load. Because a failed
 update may already be reflected in the JSON, do not repeat the same update without checking.
 
+Exit codes `4` and `5` are reported the same way regardless of which `--reviewer` you selected:
+a Grok Build discovery, authentication, capability, launch, timeout, interrupt, platform, or
+structured-output failure is reported through the same codes and the same safe diagnostic
+fields as the equivalent Claude Code failure.
+
 ## v0.1 limitations
 
 - The reviewer is a local Claude Code only.
@@ -310,6 +366,10 @@ update may already be reflected in the JSON, do not repeat the same update witho
   independently and applies only the smallest confirmed change.
 - In an environment that lacks the capabilities required for a safe Claude Code launch, POSIX
   process-group control, snapshotting, or artifact writing, AgentReview fails closed.
+- As of v0.2, a second reviewer backend, Grok Build, is available via `--reviewer grok`; the
+  items above describe the default `claude` reviewer specifically. Grok Build has its own
+  additional, honestly-documented limitations — see "Grok Build safety model" above. There is
+  still no multi-model consensus and no automatic fallback between the two backends.
 
 ## Project documents
 
@@ -319,7 +379,7 @@ update may already be reflected in the JSON, do not repeat the same update witho
 - [Support](SUPPORT.md) — where to get help
 - [Changelog](CHANGELOG.md) — record of changes
 - [License](LICENSE) — Apache License 2.0
-- [Specification](SPEC.md) — the v0.1 specification
+- [Specification](SPEC.md) — the specification, covering v0.1 and the v0.2 Grok Build reviewer
 
 ## Official references
 

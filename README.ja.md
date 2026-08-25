@@ -54,6 +54,8 @@ model の consensus、GUI、web service もありません。詳細は「v0.1 �
 - Git
 - ローカルに配置され、`PATH` から実行できる Claude Code CLI
 - `claude auth status --json` が `loggedIn: true` を返す認証済み環境
+- 任意: ローカルに配置され、`PATH` から実行できる Grok Build CLI（`grok`）と、その認証済み
+  環境。`--reviewer grok` を使う場合にのみ必要
 
 ## インストール
 
@@ -177,6 +179,24 @@ export AGENT_REVIEW_TARGET_REPO="/absolute/path/to/target-repository"
 
 `--path`、`--spec`、`--plan`、`--context` は繰り返せます。パスは対象リポジトリ内を指す必要があります。実際の変更範囲が曖昧な場合は、既定値に任せず `--range` と `--path` を明示してください。
 
+### reviewer backend を選ぶ
+
+各レビューコマンドは `--reviewer {claude,grok}` を受け付けます。既定は `claude` なので、
+`--reviewer` を指定しない既存の呼び出しはこれまでどおり Claude Code を使い続けます。
+
+```bash
+"${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick \
+  --repo "${AGENT_REVIEW_TARGET_REPO}" \
+  --range main..HEAD \
+  --reviewer grok
+```
+
+**reviewer backend 間の自動フォールバックはありません。** 選択した reviewer が使えない、
+未認証、または AgentReview が要求する安全 capability を証明できない場合、コマンドは
+別 backend を黙って試すことなく明示エラーで停止します。別の backend を使いたい場合は、
+`--reviewer` の値を変えて再実行してください。Grok の fail-closed preflight が何を証明し、
+何を証明しないかは、下記「Grok Build の安全モデル」を参照してください。
+
 ## 安全モデル
 
 AgentReview はレビュー前に元リポジトリの status、staged 差分、unstaged 差分、untracked ファイル内容と symlink target を fingerprint 化し、レビュー後に再照合します。変化を検出した場合は成果物を確定せず停止します。
@@ -203,6 +223,37 @@ symlink は snapshot で追跡も追従もしません。review scope または 
 この読み取り専用境界は、AgentReview が Claude Code に許可する tool と一時 snapshot によって構成されます。AgentReview は、Claude Code プロセスに対して OS 全体のファイルや機密情報へのアクセスを遮断する sandbox 製品ではありません。
 
 起動前に Claude Code の version、`--help` に現れる必須 safety flags、認証状態を確認します。Claude Code CLI の flags は変化し得るため、必要 capability を確認できない環境では、権限を緩めず fail closed します。v0.1 の process-group、snapshot、成果物保全に必要なプラットフォーム機能を確認できない場合も同様です。
+
+## Grok Build の安全モデル
+
+`--reviewer grok` を指定すると、Grok Build は Claude Code と同一の読み取り専用 snapshot を
+レビューします。除外規則、レビュー前後の元 working tree の fingerprint 照合、provider-neutral
+な finding 検証はすべて共通です。reviewer snapshot は、既存の `.claude/`、`.codex/`、
+`.agents/` の除外に加えて、どちらの reviewer を使う場合でも `.grok/` と `.cursor/` の
+実行設定を除外します。
+
+Grok Build は、利用者のマシンのグローバル設定、skill、plugin、hook、MCP server を発見できない
+よう、専用の隔離された home directory から起動します。AgentReview はレビューのたびに Grok
+自身の configuration report を検査してこれを証明し、それらのソースがすべて空であると証明
+できない限り起動を拒否します。レビュー自体は、tool 実行やファイル編集ができない状態で
+実行されます。これは、snapshot 外のファイルを読ませようとする probe を Grok が拒否したことで
+実測により確認済みです。この安全モデルが依拠する具体的な CLI flag は、導入されている Grok
+Build のバージョンに属し、リリースごとに変わり得るため、AgentReview が公開する文書化された
+interface としてではなく、内部実装の詳細として扱います。
+
+次の 2 点の制約は、暗黙にせずここに明記します。
+
+- Grok Build には、Claude Code の `claude auth status --json` に相当する機械可読な認証状態
+  確認がありません。認証切れや取り消し済みの credential は preflight では検出できず、実際に
+  レビューを試みた時点でのみエラーとして表面化します。
+- Grok は自身の bundled skill と agent を同梱しています。これらは利用者のマシンやレビュー
+  対象のコードではなく Grok Build のベンダー配布物に由来するため、AgentReview はこれらを
+  無効化できず、isolation check でも空であることを要求しません（できません）。
+
+起動前には、導入済み `grok` CLI の version、この安全モデルが依拠する capability を `--help`
+が文書化していること、上記の configuration isolation check が通ることも確認します。Claude
+Code と同様、必要 capability を確認できない場合は、それらのチェックを緩めるのではなく
+fail closed します。
 
 ## 成果物、検証、確定
 
@@ -250,12 +301,20 @@ validation が失敗または未完了なら `--validation-result FAIL` を記�
 
 stderr に `recovery_json` がある場合、その JSON は書き込み済みの可能性がある正本候補です。削除や手編集をせず、まず generation、finding の検証状態、validation 状態を確認してください。次の適切な `verify` または `finalize` でその絶対 JSON path を指定すると、読み込み時に欠落・不一致の Markdown を再 render します。失敗した更新が JSON へ反映済みの場合があるため、同じ更新を確認なしに繰り返さないでください。
 
+exit code `4` と `5` は、選択した `--reviewer` によらず同じ形で報告されます。Grok Build の
+discovery、認証、capability、起動、timeout、interrupt、platform、structured output の失敗は、
+Claude Code の同種の失敗と同じ code、同じ安全な診断フィールドで報告されます。
+
 ## v0.1 の制約
 
 - reviewer はローカル Claude Code のみです。
 - 他 provider、複数 model の consensus、GUI、web service はありません。
 - finding の自動採用や auto-fix は行いません。Codex が各 finding を独立検証し、確認できた最小範囲だけを修正します。
 - 安全な Claude Code 起動、POSIX process-group 制御、snapshot、成果物書き込みに必要な capability が揃わない環境では fail closed します。
+- v0.2 以降、`--reviewer grok` で第 2 の reviewer backend である Grok Build が使えます。上記の
+  各項目は既定の `claude` reviewer について述べたものです。Grok Build には固有の追加制約が
+  あり、正直に文書化しています — 上記「Grok Build の安全モデル」を参照してください。複数
+  model の consensus は依然としてなく、2 つの backend 間の自動フォールバックもありません。
 
 ## プロジェクトドキュメント
 
@@ -265,7 +324,7 @@ stderr に `recovery_json` がある場合、その JSON は書き込み済み�
 - [サポート](SUPPORT.ja.md) — 助けを得る場所
 - [変更履歴](CHANGELOG.ja.md) — 変更の記録
 - [ライセンス](LICENSE) — Apache License 2.0（[日本語の補足](LICENSE.ja.md)）
-- [仕様](SPEC.md) — v0.1 の仕様（英語）
+- [仕様](SPEC.md) — 仕様（英語、v0.1 と v0.2 の Grok Build reviewer を含む）
 
 ## 公式資料
 

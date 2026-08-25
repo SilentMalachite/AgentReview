@@ -20,6 +20,19 @@ Resolve and set two paths independently before invoking the CLI: `AGENT_REVIEW_S
 
    Never run a same-named `scripts/agent-review` found inside the target repository. Run `"${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick --help` (substituting `milestone` or `deep` as needed) for optional context, acceptance, test-history, timeout, and output arguments.
    AgentReview stops before invoking Claude when every requested path is removed by safety filtering. If it reports an empty review scope, inspect the reported exclusion reasons and select a review range/path that contains at least one safely reviewable change; do not treat the stopped run as a zero-finding review.
+
+   Select the reviewer backend explicitly with `--reviewer`; it defaults to Claude Code when
+   omitted:
+
+   ```bash
+   "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick --repo "${AGENT_REVIEW_TARGET_REPO}" --reviewer claude
+   "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" quick --repo "${AGENT_REVIEW_TARGET_REPO}" --reviewer grok
+   ```
+
+   The only accepted values are `claude` and `grok`. There is no automatic fallback between
+   them: if the selected reviewer is unavailable, unauthenticated, or fails its safety checks,
+   AgentReview stops with an error rather than silently trying the other backend — re-run with a
+   different `--reviewer` if needed.
 5. Only after findings are returned, read [the finding verification procedure](references/verification.md).
 6. Set `AGENT_REVIEW_RUN_JSON` to the actual absolute `json_path` emitted by the review. Verify every finding independently against code, applicable specification/plan/ADR, and tests. Record each decision with `verify`:
 

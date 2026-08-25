@@ -24,6 +24,13 @@ follows [Semantic Versioning](https://semver.org/).
   required files exist, the language-switch links pair up, local Markdown links resolve, no
   authoring placeholder survives, `LICENSE` matches the SHA-256 of the official Apache 2.0 text,
   and every issue-form field has a unique explicit id
+- `--reviewer {claude,grok}` for `quick` / `milestone` / `deep`. Defaults to `claude`, so an
+  invocation that never mentions `--reviewer` keeps using Claude Code exactly as before
+- A Grok Build reviewer backend (`GrokBuildReviewer`) with fail-closed capability and
+  configuration-isolation preflight: an isolated `HOME` (with `GROK_HOME` pinned to the real
+  Grok home so authentication keeps working), required flags proven present in `--help`, and
+  Grok's own configuration report proven empty for hooks, plugins, marketplaces, MCP servers,
+  LSP servers, project instructions, and permission sources before every review
 
 ### Changed
 
@@ -31,6 +38,13 @@ follows [Semantic Versioning](https://semver.org/).
   `CHANGELOG.md` are English, and the previous Japanese files moved to `README.ja.md` and
   `CHANGELOG.ja.md`. Every document links to its counterpart, and each Japanese file states that
   the English version controls
+- Finding validation is now provider-neutral (`validate_findings`) and shared by both the Claude
+  Code and Grok Build reviewer backends
+- Reviewer snapshots additionally exclude `.grok/` and `.cursor/` execution configuration,
+  alongside the existing `.claude/`, `.codex/`, and `.agents/` exclusions
+- There is no automatic fallback between reviewer backends: an unavailable, unauthenticated, or
+  unsafe `--reviewer` selection fails closed with an explicit error instead of silently
+  switching providers
 
 ## [0.1.0] - 2026-08-24
 

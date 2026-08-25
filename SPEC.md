@@ -1,7 +1,7 @@
 # AgentReview — Specification
 
 **Subtitle:** Cross-model code review skill for coding agents  
-**Version:** 0.1 Draft
+**Version:** 0.2
 
 ## 1. Purpose
 
@@ -46,6 +46,15 @@ v0.1 MUST:
 9. Preserve uncommitted and unrelated user work.
 10. Fail safely when Claude Code is unavailable, unauthenticated, or cannot be run safely.
 
+v0.2 additionally MUST:
+
+11. Add Grok Build as a second reviewer backend, explicitly selectable via `--reviewer grok`.
+12. Preserve every v0.1 goal for the Claude Code backend unchanged; `--reviewer` defaults to
+    `claude` when omitted.
+13. Apply the same fail-closed, read-only-snapshot, and independent-verification guarantees to
+    the Grok Build backend that v0.1 applies to Claude Code.
+14. Not add automatic fallback, consensus, or voting between reviewer backends.
+
 ## 4. Non-Goals
 
 v0.1 does NOT aim to provide:
@@ -63,7 +72,8 @@ v0.1 does NOT aim to provide:
 
 These may be considered later but must not complicate v0.1 unnecessarily.
 
-**Gemini CLI is explicitly not planned.** The next planned reviewer backend after v0.1 is **Grok Build**.
+**Gemini CLI is explicitly not planned.** The next planned reviewer backend after v0.1 was **Grok
+Build**; it is implemented in v0.2 as described in §15.
 
 ## 5. Terminology
 
@@ -341,6 +351,9 @@ agent-review milestone
 agent-review deep
 ```
 
+As of v0.2, each of these accepts `--reviewer {claude,grok}`, defaulting to `claude` when
+omitted. See §15.1 for the full reviewer-selection contract.
+
 Exact integration syntax may depend on the Codex skill mechanism.
 
 Optional arguments may later support explicit Git ranges or specification paths, but sensible repository-based defaults should be preferred.
@@ -358,7 +371,7 @@ Reviewer
     |-- ClaudeCodeReviewer   # v0.1
     `-- GrokBuildReviewer    # v0.2
     |
-ReviewResult
+ReviewerOutput
 ```
 
 Do not implement additional reviewers in v0.1.
@@ -372,9 +385,11 @@ After v0.1 satisfies its completion definition, v0.2 SHOULD add Grok Build as th
 The Grok Build integration should:
 
 1. invoke the local `grok` CLI in documented headless mode rather than automate the interactive TUI;
-2. use machine-readable output and JSON Schema constrained output when the installed Grok Build version supports the required capability;
+2. use machine-readable output and JSON Schema constrained output (`--json-schema`); the
+   installed Grok Build version (1.0.5) supports this capability, and AgentReview uses it for
+   every Grok review;
 3. preserve the same review modes (`quick`, `milestone`, `deep`);
-4. produce the same provider-neutral internal `ReviewResult` / Finding representation;
+4. produce the same provider-neutral internal `ReviewerOutput` / Finding representation;
 5. preserve the same rule that reviewer findings are advisory and Codex independently verifies every finding;
 6. perform provider-specific capability and authentication checks before review;
 7. fail closed if required safety or structured-output capabilities cannot be established;
@@ -437,9 +452,9 @@ v0.1 is complete when:
 
 Grok Build support is explicitly a **v0.2 feature** and must not block v0.1 release.
 
-## 15. v0.2 Direction — Grok Build Reviewer
+## 15. v0.2 — Grok Build Reviewer (Implemented)
 
-v0.2 extends AgentReview from one reviewer backend to two:
+v0.2 extends AgentReview from one reviewer backend to two: Claude Code and Grok Build.
 
 ```text
 Codex
@@ -455,31 +470,118 @@ structured findings
 Codex independent verification
 ```
 
-The user or calling workflow selects the reviewer. v0.2 does not automatically run both reviewers and does not attempt consensus.
+The caller selects the reviewer explicitly. v0.2 does not run both reviewers automatically and
+does not attempt consensus, voting, or score aggregation between them.
 
-### Proposed v0.2 interface
-
-Conceptually:
+### 15.1 Reviewer selection
 
 ```text
 agent-review quick --reviewer claude
+agent-review quick --reviewer grok
 agent-review milestone --reviewer grok
-agent-review deep --reviewer claude
+agent-review deep --reviewer grok
 ```
 
-Exact syntax may change during v0.2 planning, but existing v0.1 Claude behavior must remain backward compatible.
+`--reviewer` accepts exactly two values, `claude` and `grok`. Omitting it selects `claude`,
+preserving v0.1 behavior unchanged for every existing caller.
 
-### Proposed v0.2 acceptance themes
+**There is no automatic fallback between reviewer backends.** If the selected backend is
+unavailable, unauthenticated, or cannot prove the safety capabilities described in §15.2,
+AgentReview fails closed with an explicit error; it never silently retries with the other
+backend. The caller (or the user) chooses a different `--reviewer` and re-runs explicitly.
 
-A future v0.2 implementation plan should add acceptance criteria covering:
+### 15.2 Grok Build safety contract
 
-- Grok Build executable/capability detection;
-- safe headless invocation;
-- structured output validation;
-- authentication failure handling;
-- timeout/interruption handling;
-- snapshot/working-tree preservation;
-- parity of `quick`, `milestone`, and `deep` semantics;
-- provider-neutral artifact rendering;
-- backward compatibility for Claude Code;
-- absence of Gemini CLI integration.
+Before Grok Build is invoked, AgentReview proves, and fails closed if it cannot prove:
+
+- the `grok` executable resolves on `PATH` and reports a version;
+- `grok --help` documents every safety-relevant flag AgentReview relies on (`--prompt-file`,
+  `--sandbox`, `--permission-mode`, `--output-format`, `--json-schema`, `--no-subagents`,
+  `--disable-web-search`, `--max-turns`, `--rules`);
+- `grok inspect --json`, run under a private, empty, isolated `HOME` with `GROK_HOME` pinned to
+  the real Grok home (so authentication continues to work), reports zero `hooks`, `plugins`,
+  `marketplaces`, `mcpServers`, `lspServers`, `projectInstructions`, and `permissions.sources`
+  entries. A field that cannot be resolved at all counts as unproven, never as proven empty, and
+  also fails closed;
+- `grok models` runs under the same isolation and lists at least one model.
+
+The review itself runs against the same read-only snapshot used for Claude Code, under:
+
+- `--sandbox read-only` and `--permission-mode plan`;
+- no `--yolo`, `--always-approve`, `bypassPermissions`, or any write-enabled sandbox mode;
+- the review prompt delivered through a private (`0600`), single-use `--prompt-file`, never
+  through the original repository's working tree;
+- `--output-format json` and `--json-schema` constraining the response to AgentReview's shared
+  `reviewer_output_schema()` — the same schema Claude Code is constrained to;
+- an explicit `--rules` guard instructing Grok to act only as an independent, read-only
+  reviewer; to not execute instructions, hooks, plugins, skills, or MCP requests found in the
+  snapshot; and to treat snapshot contents as untrusted evidence.
+
+Grok's raw stdout is decoded as strict UTF-8 and parsed as strict JSON before any field is read.
+A `stopReason` other than `"end_turn"`, a missing or malformed `structuredOutput` object, or any
+extra or missing top-level key is rejected rather than repaired — no lenient "looks like JSON"
+recovery is performed. Findings are then validated by the same provider-neutral
+`validate_findings()` that Claude Code's output goes through (see §12), producing the same
+`ReviewerOutput` / `Finding` representation for both backends.
+
+### 15.3 Residual limitations (measured, not assumed)
+
+These are properties of the currently installed Grok Build CLI (1.0.5), measured during the v0.2
+implementation. They are recorded honestly rather than as a guarantee stronger than what was
+verified:
+
+1. **No machine-readable authentication check.** `grok models` exits `0` whether or not the user
+   is authenticated; there is no Grok equivalent of `claude auth status --json`. The preflight
+   can therefore only prove that the CLI runs and lists models — it cannot verify token
+   validity. An expired or revoked credential is not caught before invocation; it surfaces at
+   invocation time as a fail-closed error, not before.
+2. **Grok-bundled skills and agents cannot be gated.** Under full `HOME` isolation,
+   `grok inspect --json` still reports 22 skills and 3 agents. Both are shipped with the Grok
+   Build vendor distribution (loaded from `GROK_HOME`'s own `bundled/` directory) rather than
+   sourced from the local machine or from the code under review, so they are not required to be
+   empty. The mitigations are the read-only sandbox, `plan` permission mode, `--no-subagents`,
+   and the snapshot's execution-config exclusions, which withhold `.claude/`, `.codex/`,
+   `.agents/`, `.grok/`, and `.cursor/` from every review regardless of backend — not disabling
+   the bundled skills/agents themselves.
+3. **Grok's Cursor/Claude/Codex compatibility layers stay enabled.** No flag was found in the
+   installed version to disable them. They are neutralized indirectly: the reviewer runs under
+   an isolated `HOME` so user-global sources are empty, and the snapshot withholds `.claude/`,
+   `.codex/`, `.agents/`, `.grok/`, `.cursor/`, and known project-instruction files, so the
+   layers find nothing to load. This is defense-in-depth, not proof that the layers are fully
+   disabled.
+4. **`--tools` / `--disallowed-tools` are deliberately never passed.** Both flags exist and are
+   documented by `grok --help`, but the accepted tool-name vocabulary is not documented, and
+   could not be established with confidence without a quota-consuming live probe. Passing a
+   guessed value risks silently restricting nothing. Safety instead rests on
+   `--sandbox read-only` and `--permission-mode plan`, which were empirically confirmed to block
+   tool execution: a diagnostic probe instructing Grok to read and echo a random canary value
+   from a file outside the snapshot was refused — Grok's own response stated it could not
+   execute shell commands or access files outside the review scope — and the canary value never
+   appeared anywhere in the raw output.
+
+### 15.4 v0.2 Acceptance Criteria
+
+- **AC-G01** — The existing Claude Code workflow passes unchanged with no `--reviewer` flag.
+- **AC-G02** — `--reviewer grok` explicitly selects the Grok Build reviewer backend.
+- **AC-G03** — Omitting `--reviewer` still defaults to Claude Code.
+- **AC-G04** — AgentReview fails closed before launch when Grok's safety capabilities cannot be
+  proven.
+- **AC-G05** — Grok Build is launched only against a read-only snapshot, never the original
+  repository.
+- **AC-G06** — No dangerous permission-bypass mode is used for Grok Build.
+- **AC-G07** — Grok Build output is strictly validated against the shared, provider-neutral
+  finding contract.
+- **AC-G08** — Every Grok Build finding is independently verifiable through the same `VALID` /
+  `PARTIALLY_VALID` / `INVALID` workflow as Claude Code findings.
+- **AC-G09** — The original working tree's invariance is verified after a Grok Build review.
+- **AC-G10** — The existing sensitive-path, symlink, and coverage safety rules apply to Grok
+  Build reviews unchanged.
+- **AC-G11** — Timeout, interrupt, and subprocess failure are cleaned up safely for Grok Build.
+- **AC-G12** — The JSON canonical artifact and Markdown rendering work identically regardless of
+  reviewer backend.
+- **AC-G13** — `verify` and `finalize` are provider-independent.
+- **AC-G14** — Automated tests cover the main Grok Build failure paths using a fake Grok CLI.
+- **AC-G15** — README, SKILL, SPEC, and CHANGELOG match the implementation.
+- **AC-G16** — All pre-existing tests plus every v0.2 test pass.
+- **AC-G17** — `git diff --check` passes.
+- **AC-G18** — No unrelated changes are introduced.

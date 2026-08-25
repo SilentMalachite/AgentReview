@@ -25,12 +25,26 @@ AgentReview の主要な変更を記録します。
   の存在、言語切り替えリンクの対応、ローカル Markdown リンクの解決、執筆用プレースホルダの
   不在、`LICENSE` が公式 Apache 2.0 原文の SHA-256 と一致すること、各 issue フォームの項目が
   一意で明示的な id を持つことを確認する
+- `quick` / `milestone` / `deep` に `--reviewer {claude,grok}` を追加。既定は `claude` なので、
+  `--reviewer` を指定しない呼び出しはこれまでどおり Claude Code を使い続ける
+- fail-closed な capability 確認と configuration-isolation preflight を備えた Grok Build
+  reviewer backend（`GrokBuildReviewer`）を追加。隔離した `HOME`（認証を維持するため
+  `GROK_HOME` は実 Grok home に固定）、`--help` で存在を証明する必須 flag、hooks・plugins・
+  marketplaces・MCP server・LSP server・project instructions・permission sources が Grok
+  自身の configuration report 上ですべて空であることを毎回のレビュー前に証明する
 
 ### Changed
 
 - 公開ドキュメントの正本言語を英語へ変更した。`README.md` と `CHANGELOG.md` が英語となり、
   従来の日本語ファイルは `README.ja.md` と `CHANGELOG.ja.md` へ移動した。各文書は対応する
   もう一方へリンクし、日本語ファイルは英語版が優先する旨を明記する
+- finding 検証を provider-neutral（`validate_findings`）にし、Claude Code と Grok Build の
+  両 reviewer backend で共有するようにした
+- reviewer snapshot が、既存の `.claude/`、`.codex/`、`.agents/` の除外に加えて、`.grok/` と
+  `.cursor/` の実行設定も除外するようにした
+- reviewer backend 間の自動フォールバックは行わない。利用不可、未認証、または安全でない
+  `--reviewer` の選択は、他の provider へ黙って切り替えることなく、明示エラーで fail closed
+  する
 
 ## [0.1.0] - 2026-08-24
 
