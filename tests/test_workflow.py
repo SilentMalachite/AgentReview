@@ -1552,5 +1552,204 @@ class ReviewerDispatchTests(unittest.TestCase):
         claude.assert_not_called()
 
 
+class GrokWorkflowIntegrationTests(unittest.TestCase):
+    """Prove the Task 5 dispatcher is the only integration point Grok needs.
+
+    Every property below is exercised through the same in-process
+    ``workflow.run_review`` entry point the Claude backend uses, with only
+    the reviewer object swapped for a ``FakeReviewer`` subclass named
+    "Grok Build". None of `agent_review/` should need to change to make
+    these pass; if it does, provider-specific behavior has leaked out of
+    the Task 5 dispatch point.
+    """
+
+    def test_grok_reviewer_name_is_recorded_in_the_artifact(self) -> None:
+        from agent_review import workflow
+
+        class FakeGrok(FakeReviewer):
+            name = "Grok Build"
+
+        captured: list[object] = []
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_dirty_repository(Path(temp_dir))
+            events: list[str] = []
+            reviewer = FakeGrok(events)
+            store = FakeStore(events, repo)
+            original_create = store.create
+
+            def capture_create(run):
+                captured.append(run)
+                return original_create(run)
+
+            store.create = capture_create
+            workflow.run_review(
+                ReviewRequest(repo, ReviewMode.QUICK),
+                reviewer=reviewer,
+                store=store,
+            )
+        self.assertEqual(captured[0].reviewer, "Grok Build")
+
+    def test_snapshot_safety_is_identical_for_both_providers(self) -> None:
+        from agent_review import workflow
+
+        class FakeGrok(FakeReviewer):
+            name = "Grok Build"
+
+        def coverage_for(reviewer_class) -> CoverageReport:
+            collected: list[CoverageReport] = []
+            with tempfile.TemporaryDirectory() as temp_dir:
+                repo = initialize_dirty_repository(Path(temp_dir))
+                (repo / ".grok").mkdir()
+                (repo / ".grok" / "sandbox.toml").write_text(
+                    "[profiles.read-only]\n", encoding="utf-8"
+                )
+                (repo / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+                git(repo, "add", "-A")
+                events: list[str] = []
+                store = FakeStore(events, repo)
+                original_materialize = workflow.materialize_snapshot
+
+                @contextmanager
+                def capture(*args, **kwargs):
+                    with original_materialize(*args, **kwargs) as materialized:
+                        collected.append(materialized.coverage)
+                        yield materialized
+
+                with mock.patch.object(
+                    workflow, "materialize_snapshot", side_effect=capture
+                ):
+                    workflow.run_review(
+                        ReviewRequest(repo, ReviewMode.QUICK),
+                        reviewer=reviewer_class(events),
+                        store=store,
+                    )
+            return collected[0]
+
+        claude_coverage = coverage_for(FakeReviewer)
+        grok_coverage = coverage_for(FakeGrok)
+        self.assertEqual(
+            claude_coverage.reviewed_paths, grok_coverage.reviewed_paths
+        )
+        self.assertEqual(
+            sorted(item.path for item in claude_coverage.dropped),
+            sorted(item.path for item in grok_coverage.dropped),
+        )
+        self.assertNotIn(".env", grok_coverage.reviewed_paths)
+        self.assertNotIn(".grok/sandbox.toml", grok_coverage.reviewed_paths)
+
+    def test_working_tree_fingerprint_is_verified_after_grok_review(self) -> None:
+        from agent_review import workflow
+
+        class TreeMutatingGrok(FakeReviewer):
+            name = "Grok Build"
+
+            def __init__(self, events: list[str], repo: Path) -> None:
+                super().__init__(events)
+                self.repo = repo
+
+            def review(
+                self, *, cwd: Path, prompt: str, timeout: float
+            ) -> ReviewerOutput:
+                (self.repo / "injected.py").write_text(
+                    "print('injected')\n", encoding="utf-8"
+                )
+                return super().review(cwd=cwd, prompt=prompt, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_dirty_repository(Path(temp_dir))
+            events: list[str] = []
+            store = FakeStore(events, repo)
+            with self.assertRaises(WorkingTreeChangedError):
+                workflow.run_review(
+                    ReviewRequest(repo, ReviewMode.QUICK),
+                    reviewer=TreeMutatingGrok(events, repo),
+                    store=store,
+                )
+
+    def test_grok_reviewer_receives_the_snapshot_root_as_cwd(self) -> None:
+        # Snapshot cleanup runs inside `run_review`, before it returns, so
+        # `review.diff`'s existence must be observed from inside `review()`
+        # itself (matching the existing `DiffReadingReviewer` pattern
+        # elsewhere in this file) rather than after `run_review` returns.
+        from agent_review import workflow
+
+        class FakeGrok(FakeReviewer):
+            name = "Grok Build"
+            diff_existed_during_review = False
+
+            def review(
+                self, *, cwd: Path, prompt: str, timeout: float
+            ) -> ReviewerOutput:
+                self.diff_existed_during_review = (cwd / "review.diff").exists()
+                return super().review(cwd=cwd, prompt=prompt, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_dirty_repository(Path(temp_dir))
+            events: list[str] = []
+            reviewer = FakeGrok(events)
+            store = FakeStore(events, repo)
+            workflow.run_review(
+                ReviewRequest(repo, ReviewMode.QUICK),
+                reviewer=reviewer,
+                store=store,
+            )
+            self.assertNotEqual(reviewer.cwd.resolve(), repo.resolve())
+            self.assertTrue(reviewer.diff_existed_during_review)
+
+    def test_grok_reviewer_sees_a_read_only_snapshot(self) -> None:
+        from agent_review import workflow
+
+        class WriteAttemptingGrok(FakeReviewer):
+            name = "Grok Build"
+            write_succeeded = True
+
+            def review(
+                self, *, cwd: Path, prompt: str, timeout: float
+            ) -> ReviewerOutput:
+                try:
+                    (cwd / "grok-was-here.txt").write_text("x", encoding="utf-8")
+                except OSError:
+                    self.write_succeeded = False
+                return super().review(cwd=cwd, prompt=prompt, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_dirty_repository(Path(temp_dir))
+            events: list[str] = []
+            reviewer = WriteAttemptingGrok(events)
+            store = FakeStore(events, repo)
+            workflow.run_review(
+                ReviewRequest(repo, ReviewMode.QUICK),
+                reviewer=reviewer,
+                store=store,
+            )
+        self.assertFalse(reviewer.write_succeeded)
+
+    def test_grok_backend_uses_the_dispatcher_when_no_reviewer_is_injected(
+        self,
+    ) -> None:
+        from agent_review import workflow
+        from agent_review.models import ReviewerBackend
+
+        class FakeGrok(FakeReviewer):
+            name = "Grok Build"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = initialize_dirty_repository(Path(temp_dir))
+            events: list[str] = []
+            store = FakeStore(events, repo)
+            with mock.patch.object(
+                workflow, "discover_grok_build", return_value=FakeGrok(events)
+            ) as discovery:
+                workflow.run_review(
+                    ReviewRequest(
+                        repo,
+                        ReviewMode.QUICK,
+                        reviewer_backend=ReviewerBackend.GROK,
+                    ),
+                    store=store,
+                )
+        discovery.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()

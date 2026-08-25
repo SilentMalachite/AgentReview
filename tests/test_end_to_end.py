@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from agent_review.grok_reviewer import GROK_REQUIRED_CAPABILITIES
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 AGENT_REVIEW = PROJECT_ROOT / "scripts" / "agent-review"
@@ -24,6 +26,44 @@ FINDING = {
     "explanation": "Callers would receive an incorrect result.",
     "suggested_direction": "Return the value required by the specification.",
 }
+
+# Three findings so a single Grok review can exercise all three verdicts
+# (VALID, PARTIALLY_VALID, INVALID) during verify/finalize.
+GROK_FINDINGS = [
+    {
+        "id": "AR-001",
+        "severity": "HIGH",
+        "title": "Incorrect return value",
+        "path": "src/calculate.py",
+        "location": "line 2",
+        "category": "correctness",
+        "evidence": "The function returns 0 instead of the specified value.",
+        "explanation": "Callers would receive an incorrect result.",
+        "suggested_direction": "Return the value required by the specification.",
+    },
+    {
+        "id": "AR-002",
+        "severity": "MEDIUM",
+        "title": "Regression test does not cover the reported branch",
+        "path": "tests/test_calculate.py",
+        "location": "line 3",
+        "category": "testing",
+        "evidence": "The test only asserts a single branch of behavior.",
+        "explanation": "Regressions in the untested branch would go undetected.",
+        "suggested_direction": None,
+    },
+    {
+        "id": "AR-003",
+        "severity": "LOW",
+        "title": "Undocumented return contract",
+        "path": "src/calculate.py",
+        "location": "line 1",
+        "category": "maintainability",
+        "evidence": "The function's return contract is not documented.",
+        "explanation": "Future maintainers may not preserve the intended contract.",
+        "suggested_direction": "Add a docstring describing the return contract.",
+    },
+]
 
 
 def run_git(repo: Path, *args: str) -> bytes:
@@ -91,11 +131,106 @@ def initialize_repository(parent: Path) -> Path:
     return repo
 
 
-def install_fake_bin(parent: Path, *, with_claude: bool = True) -> Path:
+def _write_fake_grok(bin_dir: Path) -> Path:
+    """Write a fake `grok` executable satisfying discovery and review.
+
+    Two behaviors are deliberately different from the fake `claude` above,
+    matching what was measured against the real Grok Build CLI:
+
+      - The prompt is read from the file named by `--prompt-file`, never
+        from stdin or argv (argv would leak the whole prompt into the local
+        process list).
+      - The output envelope is Grok's shape, not Claude's: `stopReason`
+        (not `is_error`/`type`/`subtype`) signals success, and findings
+        live under camelCase `structuredOutput` (not `structured_output`).
+    """
+    required_flags = " ".join(GROK_REQUIRED_CAPABILITIES)
+    inspect_report = json.dumps(
+        {
+            "hooks": [],
+            "plugins": [],
+            "marketplaces": [],
+            "mcpServers": [],
+            "lspServers": [],
+            "projectInstructions": [],
+            "permissions": {"sources": []},
+        },
+        separators=(",", ":"),
+    )
+    envelope = json.dumps(
+        {
+            "text": "grok fake output",
+            "stopReason": "end_turn",
+            "sessionId": "fake-session",
+            "requestId": "fake-request",
+            "thought": "fake reasoning prose",
+            "usage": {},
+            "num_turns": 1,
+            "total_cost_usd": 0.005,
+            "structuredOutput": {"findings": GROK_FINDINGS},
+        },
+        separators=(",", ":"),
+    )
+    fake = bin_dir / "grok"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--version']:\n"
+        "    print('1.0.5-fake')\n"
+        "elif args == ['--help']:\n"
+        f"    print({required_flags!r})\n"
+        "elif args == ['inspect', '--json']:\n"
+        f"    print({inspect_report!r})\n"
+        "elif args == ['models']:\n"
+        "    print('grok-2-fake')\n"
+        "elif args[:1] == ['--prompt-file']:\n"
+        "    prompt = Path(args[1]).read_text(encoding='utf-8')\n"
+        "    root = Path.cwd()\n"
+        "    entries = []\n"
+        "    files = {}\n"
+        "    for path in sorted(root.rglob('*')):\n"
+        "        relative = path.relative_to(root).as_posix()\n"
+        "        entries.append(relative)\n"
+        "        if path.is_file():\n"
+        "            files[relative] = path.read_bytes().decode('utf-8', 'replace')\n"
+        "    control = json.loads(\n"
+        "        (Path(os.environ['TMPDIR']) / 'agent-review-fake-control.json')\n"
+        "        .read_text(encoding='utf-8')\n"
+        "    )\n"
+        "    capture = {\n"
+        "        'argv': args,\n"
+        "        'cwd': str(root),\n"
+        "        'entries': entries,\n"
+        "        'files': files,\n"
+        "        'prompt': prompt,\n"
+        "    }\n"
+        "    Path(control['capture']).write_text(\n"
+        "        json.dumps(capture, sort_keys=True), encoding='utf-8'\n"
+        "    )\n"
+        f"    print({envelope!r})\n"
+        "else:\n"
+        "    print('unexpected grok invocation: ' + repr(args), file=sys.stderr)\n"
+        "    raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o700)
+    return fake
+
+
+def install_fake_bin(
+    parent: Path, *, with_claude: bool = True, with_grok: bool = False
+) -> Path:
     assert GIT is not None
     bin_dir = parent / "fake-bin"
     bin_dir.mkdir()
     (bin_dir / "git").symlink_to(GIT)
+    if with_grok:
+        _write_fake_grok(bin_dir)
     if not with_claude:
         return bin_dir
 
@@ -694,6 +829,161 @@ class AgentReviewEndToEndTests(unittest.TestCase):
             markdown = markdown_path.read_text(encoding="utf-8")
             self.assertIn("Results: FAIL", markdown)
             self.assertNotIn("Status: COMPLETE", markdown)
+
+
+@unittest.skipUnless(SUPPORTED, "POSIX and Git are required for safe end-to-end tests")
+class GrokEndToEndTests(unittest.TestCase):
+    """Real-subprocess proof that Grok Build is a drop-in second backend.
+
+    This drives the actual `scripts/agent-review` entry point as a child
+    process with `--reviewer grok`, exactly as `AgentReviewEndToEndTests`
+    does for Claude, so the real `discover_grok_build()` preflight and the
+    real `GrokBuildReviewer.review()` invocation both run for real against
+    the fake `grok` executable installed by `install_fake_bin`.
+    """
+
+    preserved_paths = (
+        "src/calculate.py",
+        "staged.txt",
+        "notes.bin",
+        "credentials.json",
+    )
+
+    def test_grok_run_can_be_verified_and_finalized(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            repo = initialize_repository(parent)
+            bin_dir = install_fake_bin(parent, with_claude=False, with_grok=True)
+            capture_path = parent / "grok-capture.json"
+            before = repository_state(repo, self.preserved_paths)
+
+            result = review(
+                repo,
+                bin_dir,
+                capture_path,
+                "quick",
+                "--reviewer",
+                "grok",
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(repository_state(repo, self.preserved_paths), before)
+
+            json_path, markdown_path = success_paths(result)
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["run"]["reviewer"], "Grok Build")
+            findings = payload["run"]["findings"]
+            self.assertEqual(len(findings), 3)
+
+            capture = json.loads(capture_path.read_text(encoding="utf-8"))
+            # The prompt reached Grok via --prompt-file, never argv or stdin.
+            self.assertIn("--prompt-file", capture["argv"])
+            self.assertNotIn("-p", capture["argv"])
+            self.assertIn("Review mode: quick", capture["prompt"])
+            # The reviewer's cwd is the read-only snapshot root, not the
+            # real repository.
+            self.assertNotEqual(Path(capture["cwd"]), repo)
+            self.assertIn("review.diff", capture["entries"])
+
+            verdicts = ("VALID", "PARTIALLY_VALID", "INVALID")
+            actions = {
+                "VALID": "EDIT_SOURCE",
+                "PARTIALLY_VALID": "EDIT_SOURCE",
+                "INVALID": "NO_CHANGE",
+            }
+            for index, verdict in enumerate(verdicts):
+                finding_id = findings[index]["finding"]["id"]
+                verification = invoke(
+                    bin_dir,
+                    capture_path,
+                    "verify",
+                    str(json_path),
+                    finding_id,
+                    "--verdict",
+                    verdict,
+                    "--evidence",
+                    "checked the branch",
+                    "--reasoning",
+                    "independently reproduced",
+                    "--action",
+                    actions[verdict],
+                )
+                self.assertEqual(verification.returncode, 0, verification.stderr)
+
+            finalized = invoke(
+                bin_dir,
+                capture_path,
+                "finalize",
+                str(json_path),
+                "--validation-command",
+                "python -m unittest tests.test_calculate",
+                "--validation-result",
+                "PASS",
+            )
+            self.assertEqual(finalized.returncode, 0, finalized.stderr)
+
+            completed = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(completed["status"], "COMPLETE")
+            recorded_verdicts = {
+                item["finding"]["id"]: item["verification"]["verdict"]
+                for item in completed["run"]["findings"]
+            }
+            self.assertEqual(
+                recorded_verdicts,
+                {
+                    findings[0]["finding"]["id"]: "VALID",
+                    findings[1]["finding"]["id"]: "PARTIALLY_VALID",
+                    findings[2]["finding"]["id"]: "INVALID",
+                },
+            )
+            self.assertEqual(repository_state(repo, self.preserved_paths), before)
+
+            markdown = markdown_path.read_text(encoding="utf-8")
+            self.assertIn("Reviewer: Grok Build", markdown)
+
+    def test_missing_grok_fails_safely_without_artifact_or_tree_change(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            repo = initialize_repository(parent)
+            bin_dir = install_fake_bin(parent, with_claude=False, with_grok=False)
+            capture_path = parent / "missing-grok-capture.json"
+            before = repository_state(repo, self.preserved_paths)
+
+            result = review(repo, bin_dir, capture_path, "quick", "--reviewer", "grok")
+
+            self.assertEqual(result.returncode, 4, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(
+                result.stderr,
+                "agent-review: reviewer executable was not found\n",
+            )
+            self.assertFalse((repo / "artifacts").exists())
+            self.assertEqual(repository_state(repo, self.preserved_paths), before)
+
+    def test_grok_snapshot_withholds_dot_grok_and_dot_env(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            repo = initialize_repository(parent)
+            write(repo / ".env", "TOKEN=TOP_SECRET_VALUE\n")
+            write(repo / ".grok" / "sandbox.toml", "[profiles.read-only]\n")
+            run_git(repo, "add", ".grok")
+            bin_dir = install_fake_bin(parent, with_claude=False, with_grok=True)
+            capture_path = parent / "grok-secret-capture.json"
+
+            result = review(repo, bin_dir, capture_path, "quick", "--reviewer", "grok")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            capture_text = capture_path.read_text(encoding="utf-8")
+            capture = json.loads(capture_text)
+            self.assertNotIn(".env", capture["entries"])
+            self.assertFalse(
+                any(
+                    entry == ".grok" or entry.startswith(".grok/")
+                    for entry in capture["entries"]
+                )
+            )
+            self.assertNotIn("TOP_SECRET_VALUE", capture_text)
+            self.assertNotIn("[profiles.read-only]", capture_text)
 
 
 if __name__ == "__main__":
