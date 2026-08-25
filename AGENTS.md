@@ -6,7 +6,7 @@ AgentReview is a cross-model code review skill for coding agents.
 
 The initial release (v0.1) targets this workflow:
 
-1. A primary agent implements. AgentReview is agent-agnostic; Codex is the documented integration.
+1. A primary agent is the implementation agent. AgentReview is agent-agnostic; Codex is the documented integration.
 2. The primary agent completes an implementation or milestone.
 3. AgentReview invokes Claude Code as an independent, read-only reviewer.
 4. Claude Code returns structured review findings.

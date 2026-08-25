@@ -6,8 +6,8 @@
 
 AgentReview sends changes to an independent reviewer — Claude Code or Grok Build — for review
 in a read-only snapshot, then has your primary agent verify every finding before any fix is
-applied. AgentReview neither identifies nor controls the primary agent, so any coding agent can
-drive it; Codex is the documented integration.
+applied. AgentReview is a plain CLI and neither identifies nor controls the primary agent, so any
+coding agent that can run a shell command can drive it; Codex is the documented integration.
 
 ## What it does
 
@@ -307,7 +307,7 @@ the Markdown is missing or does not match the JSON, the next `verify` or `finali
 the JSON re-renders it from the source of truth.
 
 After the review, use the actual absolute `json_path` from standard output and verify the
-findings one at a time. A Claude Code finding is advice; neither its severity nor its suggestion
+findings one at a time. A reviewer finding is advice; neither its severity nor its suggestion
 is evidence.
 
 ```bash

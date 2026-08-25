@@ -9,7 +9,7 @@ AgentReview enables a primary coding agent to request an independent code review
 
 The first supported workflow is:
 
-**Primary Agent -> Reviewer -> Primary Agent verification**
+**Primary Agent -> Claude Code -> Primary Agent verification**
 
 The purpose is not to make Claude Code authoritative. The purpose is to introduce an independent model perspective while keeping final technical judgment with the primary agent and the project's specifications/tests.
 
@@ -78,9 +78,9 @@ Build**; it is implemented in v0.2 as described in §15.
 ## 5. Terminology
 
 **Primary Agent**  
-The coding agent responsible for implementation and final verification. AgentReview neither
-identifies nor controls it, so any coding agent can fill this role; Codex is the documented
-integration.
+The coding agent responsible for implementation and final verification. AgentReview is a plain
+CLI and neither identifies nor controls it, so any coding agent that can run a shell command can
+fill this role; Codex is the documented integration.
 
 **Reviewer**  
 An independent external coding model. In v0.1 this is Claude Code.
@@ -447,7 +447,7 @@ v0.1 is complete when:
 
 - AC-01 through AC-12 are demonstrably satisfied;
 - automated tests cover core command construction, parsing, error paths, and safety behavior;
-- a real Primary Agent -> Claude Code -> Primary Agent verification workflow has been tested on a representative Git repository;
+- a real Codex -> Claude Code -> Codex verification workflow has been tested on a representative Git repository;
 - installation and usage are documented;
 - limitations are documented;
 - no additional reviewer backend is required for the v0.1 release.

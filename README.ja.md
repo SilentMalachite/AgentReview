@@ -7,7 +7,7 @@
 
 この文書は [README.md](README.md) の翻訳です。英語版が正本であり、内容が食い違う場合は英語版が優先します。
 
-AgentReview は、変更を独立した reviewer（Claude Code または Grok Build）に渡して読み取り専用の snapshot 上でレビューさせ、修正を適用する前に主エージェント自身がすべての finding を検証する skill です。AgentReview は主エージェントを識別も制御もしないため、どのコーディングエージェントからでも駆動できます。文書化済みの統合は Codex です。
+AgentReview は、変更を独立した reviewer（Claude Code または Grok Build）に渡して読み取り専用の snapshot 上でレビューさせ、修正を適用する前に主エージェント自身がすべての finding を検証する skill です。AgentReview は単なる CLI であり、主エージェントを識別も制御もしません。したがってシェルコマンドを実行できるコーディングエージェントであれば、どれからでも駆動できます。文書化済みの統合は Codex です。
 
 ## これは何をするものか
 
@@ -262,7 +262,7 @@ fail closed します。
 
 JSON が唯一の正本です。Markdown は同じ generation の人間向け派生物で、JSON の初期 generation は `1`、各 `verify` と `finalize` で増加します。Markdown が欠落または JSON と不一致なら、次に JSON を読み込む `verify` または `finalize` が正本から再 render します。
 
-レビュー後、標準出力の実際の絶対 `json_path` を使い、finding を一件ずつ検証します。Claude Code の finding は助言であり、severity や提案自体は証拠ではありません。
+レビュー後、標準出力の実際の絶対 `json_path` を使い、finding を一件ずつ検証します。reviewer の finding は助言であり、severity や提案自体は証拠ではありません。
 
 ```bash
 export AGENT_REVIEW_RUN_JSON="/absolute/path/to/target-repository/.agent-review/reviews/REVIEW.json"
