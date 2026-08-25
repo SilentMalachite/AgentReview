@@ -1464,5 +1464,54 @@ class OutputParsingTests(unittest.TestCase):
                 )
 
 
+class ProbeParameterizationTests(unittest.TestCase):
+    def test_default_provider_and_env_are_unchanged(self) -> None:
+        import inspect
+
+        from agent_review.reviewer import _run_probe
+
+        signature = inspect.signature(_run_probe)
+        self.assertEqual(
+            signature.parameters["provider"].default, "Claude Code"
+        )
+        self.assertIsNone(signature.parameters["env"].default)
+        self.assertIsNone(signature.parameters["interrupt_type"].default)
+
+    def test_explicit_env_replaces_the_claude_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "printenv-probe"
+            script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "print(os.environ.get('AR_PROBE_MARKER', 'absent'))\n"
+            )
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+            result = _run_probe(
+                [str(script)],
+                timeout=10.0,
+                stage="probe",
+                error_type=ClaudeCapabilityError,
+                env={"PATH": os.environ.get("PATH", ""), "AR_PROBE_MARKER": "present"},
+            )
+        self.assertEqual(result.stdout.strip(), "present")
+
+    def test_explicit_env_is_not_rejected_by_custom_endpoint_guard(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"ANTHROPIC_BASE_URL": "https://gateway.invalid"}
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                script = Path(directory) / "ok-probe"
+                script.write_text("#!/usr/bin/env python3\nprint('ok')\n")
+                script.chmod(script.stat().st_mode | stat.S_IXUSR)
+                result = _run_probe(
+                    [str(script)],
+                    timeout=10.0,
+                    stage="probe",
+                    error_type=ClaudeCapabilityError,
+                    env={"PATH": os.environ.get("PATH", "")},
+                )
+        self.assertEqual(result.stdout.strip(), "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

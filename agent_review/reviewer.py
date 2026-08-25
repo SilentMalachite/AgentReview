@@ -271,6 +271,9 @@ def _run_probe(
     timeout: float,
     stage: str,
     error_type: type[ReviewerError],
+    provider: str = "Claude Code",
+    env: dict[str, str] | None = None,
+    interrupt_type: type[ReviewerError] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     timed_out = False
     interrupted = False
@@ -280,7 +283,7 @@ def _run_probe(
         process = subprocess.Popen(
             command,
             cwd=Path(os.path.abspath(os.sep)),
-            env=_reviewer_environment(),
+            env=(env if env is not None else _reviewer_environment()),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -291,7 +294,7 @@ def _run_probe(
         os_diagnostic = _safe_os_error(error)
     if os_diagnostic is not None:
         raise error_type(
-            f"Claude Code {stage} could not execute: {os_diagnostic}"
+            f"{provider} {stage} could not execute: {os_diagnostic}"
         )
     assert process is not None
 
@@ -304,12 +307,14 @@ def _run_probe(
         _stop_process_group(process)
         interrupted = True
     if timed_out:
-        raise error_type(f"Claude Code {stage} timed out")
+        raise error_type(f"{provider} {stage} timed out")
     if interrupted:
-        raise ClaudeInterruptedError(f"Claude Code {stage} was interrupted")
+        raise (interrupt_type or ClaudeInterruptedError)(
+            f"{provider} {stage} was interrupted"
+        )
     if process.returncode != 0:
         raise error_type(
-            f"Claude Code {stage} failed with exit code {process.returncode}",
+            f"{provider} {stage} failed with exit code {process.returncode}",
             diagnostic=ProcessDiagnostic(
                 exit_code=process.returncode,
                 stdout_bytes=len(stdout),
@@ -318,7 +323,7 @@ def _run_probe(
         )
     stdout_valid, decoded_stdout = _strict_utf8_decode(stdout)
     if not stdout_valid:
-        raise error_type(f"Claude Code {stage} stdout was not valid UTF-8")
+        raise error_type(f"{provider} {stage} stdout was not valid UTF-8")
     return subprocess.CompletedProcess(
         args=command,
         returncode=process.returncode,
