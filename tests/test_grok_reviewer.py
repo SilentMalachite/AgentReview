@@ -940,8 +940,8 @@ class ProjectScopeIsolationTests(unittest.TestCase):
     """GrokBuildReviewer.review() re-runs the isolation probe from the
     snapshot itself, closing the gap discover_grok_build() leaves: its own
     HOME-scope probe never sees the snapshot, because discovery runs before
-    any snapshot exists (agent_review/workflow.py: discover_reviewer() at
-    line 288, materialize_snapshot() at 303).
+    any snapshot exists (agent_review/workflow.py: the discover_reviewer()
+    call runs before the materialize_snapshot() call).
     """
 
     def test_leaked_project_instructions_at_snapshot_vantage_fails_closed(
