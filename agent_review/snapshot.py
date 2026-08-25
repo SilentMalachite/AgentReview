@@ -39,7 +39,7 @@ SECRET_NAMES = {
 SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 SECRET_DIRS = {".ssh", ".aws", ".gnupg"}
 EXECUTION_CONFIG_DIRS = {".claude", ".codex", ".agents", ".grok", ".cursor"}
-EXECUTION_CONFIG_FILES = {".mcp.json", ".claude.json"}
+EXECUTION_CONFIG_FILES = {".mcp.json", ".claude.json", ".cursorrules", ".cursorignore"}
 PROJECT_INSTRUCTION_FILES = {"agents.md", "claude.md", "claude.local.md"}
 REVIEW_INPUT_FILES = {"review-brief.md", "review.diff"}
 class SnapshotError(RuntimeError):

@@ -1552,6 +1552,7 @@ class ReviewerDispatchTests(unittest.TestCase):
         claude.assert_not_called()
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX-only reviewer and snapshot safety")
 class GrokWorkflowIntegrationTests(unittest.TestCase):
     """Prove the Task 5 dispatcher is the only integration point Grok needs.
 

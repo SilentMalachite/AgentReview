@@ -2904,6 +2904,37 @@ class GrokExecutionConfigExclusionTests(unittest.TestCase):
             ),
         )
 
+    def test_cursorrules_and_cursorignore_root_files_are_dropped(self) -> None:
+        from agent_review import snapshot
+        from agent_review.git_context import ReviewScope
+
+        scope = ReviewScope(
+            root=Path("/repo"),
+            kind="working_tree",
+            label="working-tree:HEAD",
+            snapshot_revision="a" * 40,
+            changed_paths=(
+                ".cursorrules",
+                ".cursorignore",
+                "src/app.py",
+            ),
+            paths=(),
+            range_spec="HEAD",
+            diff_revision="a" * 40,
+        )
+
+        result = snapshot.filter_sensitive_review_paths(scope, ())
+
+        self.assertEqual(result.diff_paths, ("src/app.py",))
+        self.assertEqual(result.skipped_execution_config_count, 2)
+        self.assertEqual(
+            tuple((item.path, item.reason) for item in result.dropped),
+            (
+                (".cursorrules", "execution-config"),
+                (".cursorignore", "execution-config"),
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

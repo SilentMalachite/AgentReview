@@ -1105,6 +1105,25 @@ class NeutralReviewerErrorTests(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertNotIn("PRIVATE", stderr.getvalue())
 
+    def test_neutral_authentication_error_exits_four(self) -> None:
+        # This is the clause a Grok run is most likely to reach: Grok
+        # authentication cannot be verified at preflight (there is no
+        # machine-readable equivalent of `claude auth status --json`), so an
+        # expired or revoked credential is only discovered at invocation
+        # time, as a ReviewerAuthenticationError. It is also the least
+        # tested clause of cli.main's except chain.
+        from agent_review.reviewer import ReviewerAuthenticationError
+
+        with mock.patch(
+            "agent_review.cli.run_review",
+            side_effect=ReviewerAuthenticationError("PRIVATE body"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["quick", "--repo", "."])
+        self.assertEqual(code, 4)
+        self.assertNotIn("PRIVATE", stderr.getvalue())
+
     def test_claude_errors_remain_subclasses(self) -> None:
         from agent_review.reviewer import (
             ClaudeAuthenticationError,

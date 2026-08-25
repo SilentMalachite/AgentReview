@@ -410,6 +410,79 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaises(UnsupportedReviewerPlatform):
                 discover_grok_build()
 
+    def test_isolated_home_construction_failure_fails_closed_without_leaking(
+        self,
+    ) -> None:
+        # tempfile.TemporaryDirectory(...) can raise OSError on construction
+        # (e.g. an unwritable TMPDIR), before the `with` block in
+        # discover_grok_build() ever runs. That must surface as a typed
+        # GrokCapabilityError, not a bare OSError, and must not leak the
+        # filesystem path or strerror the real OSError would carry.
+        secret_path = "/private/secret-tmp-root/leak-me"
+        secret_strerror = "No space left on device (SECRET DETAIL)"
+        with tempfile.TemporaryDirectory() as directory:
+            executable = write_fake_grok(Path(directory))
+            with (
+                mock.patch(
+                    "agent_review.grok_reviewer.shutil.which",
+                    return_value=str(executable),
+                ),
+                mock.patch(
+                    "agent_review.grok_reviewer._isolated_home",
+                    side_effect=OSError(28, secret_strerror, secret_path),
+                ),
+            ):
+                with self.assertRaises(GrokCapabilityError) as caught:
+                    discover_grok_build()
+        message = str(caught.exception)
+        self.assertIn("OSError", message)
+        self.assertIn("28", message)
+        self.assertNotIn(secret_path, message)
+        self.assertNotIn(secret_strerror, message)
+        self.assertNotIn("No space left", message)
+
+    def test_isolated_home_cleanup_failure_fails_closed_without_leaking(
+        self,
+    ) -> None:
+        # TemporaryDirectory.__exit__ can also raise OSError, during
+        # cleanup, after the `with` block's body has already succeeded.
+        # That must be converted the same way as a construction failure.
+        secret_path = "/private/secret-tmp-root/leak-me"
+        secret_strerror = "Directory not empty (SECRET DETAIL)"
+
+        class _CleanupFailingHome:
+            def __init__(self, path: str) -> None:
+                self._path = path
+
+            def __enter__(self) -> str:
+                return self._path
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                raise OSError(39, secret_strerror, secret_path)
+
+        with tempfile.TemporaryDirectory() as directory:
+            executable = write_fake_grok(Path(directory))
+            real_home = str(Path(directory) / "isolated-home")
+            os.makedirs(real_home, exist_ok=True)
+            with (
+                mock.patch(
+                    "agent_review.grok_reviewer.shutil.which",
+                    return_value=str(executable),
+                ),
+                mock.patch(
+                    "agent_review.grok_reviewer._isolated_home",
+                    return_value=_CleanupFailingHome(real_home),
+                ),
+            ):
+                with self.assertRaises(GrokCapabilityError) as caught:
+                    discover_grok_build()
+        message = str(caught.exception)
+        self.assertIn("OSError", message)
+        self.assertIn("39", message)
+        self.assertNotIn(secret_path, message)
+        self.assertNotIn(secret_strerror, message)
+        self.assertNotIn("Directory not empty", message)
+
 
 class EnvironmentTests(unittest.TestCase):
     def test_home_is_isolated_and_grok_home_is_preserved(self) -> None:
@@ -675,6 +748,79 @@ class ProcessSafetyTests(unittest.TestCase):
         for value in (0, -1, float("inf"), float("nan"), True):
             with self.assertRaises(ValueError):
                 reviewer.review(cwd=Path("/x"), prompt="p", timeout=value)
+
+    def test_isolated_home_construction_failure_fails_closed_without_leaking(
+        self,
+    ) -> None:
+        # Mirrors the discovery-site guard: tempfile.TemporaryDirectory(...)
+        # can raise OSError on construction (e.g. an unwritable TMPDIR)
+        # before GrokBuildReviewer.review()'s `with` block ever runs. That
+        # must surface as a typed GrokInvocationError, not a bare OSError,
+        # and must not leak the filesystem path or strerror the real
+        # OSError would carry.
+        from agent_review.grok_reviewer import GrokInvocationError
+
+        secret_path = "/private/secret-tmp-root/leak-me"
+        secret_strerror = "No space left on device (SECRET DETAIL)"
+        with tempfile.TemporaryDirectory() as directory:
+            reviewer = self._reviewer(directory, "raise SystemExit(0)\n")
+            with mock.patch(
+                "agent_review.grok_reviewer._isolated_home",
+                side_effect=OSError(28, secret_strerror, secret_path),
+            ):
+                with self.assertRaises(GrokInvocationError) as caught:
+                    reviewer.review(
+                        cwd=Path(directory), prompt="review", timeout=10.0
+                    )
+        message = str(caught.exception)
+        self.assertIn("OSError", message)
+        self.assertIn("28", message)
+        self.assertNotIn(secret_path, message)
+        self.assertNotIn(secret_strerror, message)
+        self.assertNotIn("No space left", message)
+
+    def test_isolated_home_cleanup_failure_fails_closed_without_leaking(
+        self,
+    ) -> None:
+        # TemporaryDirectory.__exit__ can also raise OSError during cleanup,
+        # after the review body has already run (here: a normal nonzero-exit
+        # invocation failure). The cleanup OSError must still be converted
+        # to a typed GrokInvocationError without leaking its path or
+        # strerror, and the prior scrub of `prompt`/`prompt_bytes` for the
+        # invocation failure must not prevent that conversion.
+        from agent_review.grok_reviewer import GrokInvocationError
+
+        secret_path = "/private/secret-tmp-root/leak-me"
+        secret_strerror = "Directory not empty (SECRET DETAIL)"
+
+        class _CleanupFailingHome:
+            def __init__(self, path: str) -> None:
+                self._path = path
+
+            def __enter__(self) -> str:
+                return self._path
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                raise OSError(39, secret_strerror, secret_path)
+
+        with tempfile.TemporaryDirectory() as directory:
+            reviewer = self._reviewer(directory, "raise SystemExit(3)\n")
+            real_home = str(Path(directory) / "isolated-home")
+            os.makedirs(real_home, exist_ok=True)
+            with mock.patch(
+                "agent_review.grok_reviewer._isolated_home",
+                return_value=_CleanupFailingHome(real_home),
+            ):
+                with self.assertRaises(GrokInvocationError) as caught:
+                    reviewer.review(
+                        cwd=Path(directory), prompt="review", timeout=10.0
+                    )
+        message = str(caught.exception)
+        self.assertIn("OSError", message)
+        self.assertIn("39", message)
+        self.assertNotIn(secret_path, message)
+        self.assertNotIn(secret_strerror, message)
+        self.assertNotIn("Directory not empty", message)
 
 
 def grok_finding(**overrides: object) -> dict[str, object]:

@@ -102,10 +102,12 @@ GROK_FORBIDDEN_FLAGS = frozenset(
     }
 )
 
-# Grok has no --setting-sources equivalent. Isolation is proven, not assumed:
-# every one of these `grok inspect --json` fields must (a) actually be
-# present in the report and (b) be an empty array under the isolated HOME.
-# A field that cannot be resolved at all (missing top-level key, or a
+# Grok has no --setting-sources equivalent. HOME-scope isolation is proven,
+# not assumed: every one of these `grok inspect --json` fields must (a)
+# actually be present in the report and (b) be an empty array under the
+# isolated HOME, as observed from the neutral working directory `_run_probe`
+# uses for this probe (`cwd=Path(os.path.abspath(os.sep))`, i.e. `/`). A
+# field that cannot be resolved at all (missing top-level key, or a
 # missing/non-object intermediate for a dotted path) is NOT treated as
 # "proven empty" - it fails closed too (see _resolve_path /
 # _require_isolated_configuration). Silently skipping an unresolved field
@@ -113,6 +115,17 @@ GROK_FORBIDDEN_FLAGS = frozenset(
 # constant's own earlier "mcp_servers" vs the real "mcpServers") could pass
 # a real leak through undetected; that gap is now closed structurally, not
 # just by getting today's key names right.
+#
+# What this does NOT prove: project-scope isolation. The actual review runs
+# with cwd set to the snapshot root (GrokBuildReviewer.review(), not `/`),
+# and this probe never re-runs from that vantage point, so project-scope
+# isolation rests on the snapshot's own execution-config and
+# project-instruction-file exclusions (agent_review/snapshot.py), not on a
+# proof from this preflight. Re-running this probe with the snapshot as the
+# working directory would extend the proof to project scope; it is
+# deliberately left as follow-up (it adds a subprocess call inside the
+# review path and interacts with snapshot read-only lock ordering) rather
+# than done here.
 #
 # Measured against the real `grok inspect --json` (Grok Build 1.0.5), with
 # HOME redirected to a fresh empty directory and GROK_HOME pinned to the
@@ -275,69 +288,88 @@ def discover_grok_build(
     executable_path = Path(resolved)
     grok_home = default_grok_home()
 
-    with _isolated_home() as home:
-        version = _probe(
-            executable_path,
-            ["--version"],
-            timeout=probe_timeout,
-            stage="version check",
-            error_type=GrokCapabilityError,
-            home=home,
-            grok_home=grok_home,
-        ).strip()
-        if not version:
-            raise GrokCapabilityError("Grok Build version check returned no version")
+    try:
+        with _isolated_home() as home:
+            version = _probe(
+                executable_path,
+                ["--version"],
+                timeout=probe_timeout,
+                stage="version check",
+                error_type=GrokCapabilityError,
+                home=home,
+                grok_home=grok_home,
+            ).strip()
+            if not version:
+                raise GrokCapabilityError(
+                    "Grok Build version check returned no version"
+                )
 
-        help_text = _probe(
-            executable_path,
-            ["--help"],
-            timeout=probe_timeout,
-            stage="help check",
-            error_type=GrokCapabilityError,
-            home=home,
-            grok_home=grok_home,
-        )
-        help_options = frozenset(_HELP_OPTION.findall(help_text))
-        missing = [
-            flag for flag in GROK_REQUIRED_CAPABILITIES if flag not in help_options
-        ]
-        if missing:
-            raise GrokCapabilityError(
-                "Grok Build cannot prove required safe capabilities: "
-                + ", ".join(missing)
+            help_text = _probe(
+                executable_path,
+                ["--help"],
+                timeout=probe_timeout,
+                stage="help check",
+                error_type=GrokCapabilityError,
+                home=home,
+                grok_home=grok_home,
             )
+            help_options = frozenset(_HELP_OPTION.findall(help_text))
+            missing = [
+                flag
+                for flag in GROK_REQUIRED_CAPABILITIES
+                if flag not in help_options
+            ]
+            if missing:
+                raise GrokCapabilityError(
+                    "Grok Build cannot prove required safe capabilities: "
+                    + ", ".join(missing)
+                )
 
-        inspect_text = _probe(
-            executable_path,
-            ["inspect", "--json"],
-            timeout=probe_timeout,
-            stage="configuration isolation check",
-            error_type=GrokUnsafeConfigurationError,
-            home=home,
-            grok_home=grok_home,
-        )
-        _require_isolated_configuration(inspect_text)
-
-        # Usability probe. Measured on Grok Build 1.0.5: `grok models` exits 0
-        # whether or not the user is authenticated, and there is no machine
-        # readable equivalent of `claude auth status --json`. This probe can
-        # therefore only prove that the CLI runs and lists at least one model
-        # under the isolated environment. It does NOT verify token validity;
-        # an expired or revoked credential surfaces at invocation time as a
-        # fail-closed GrokInvocationError.
-        models_text = _probe(
-            executable_path,
-            ["models"],
-            timeout=probe_timeout,
-            stage="usability check",
-            error_type=GrokAuthenticationError,
-            home=home,
-            grok_home=grok_home,
-        )
-        if not models_text.strip():
-            raise GrokAuthenticationError(
-                "Grok Build usability check returned no model listing"
+            inspect_text = _probe(
+                executable_path,
+                ["inspect", "--json"],
+                timeout=probe_timeout,
+                stage="configuration isolation check",
+                error_type=GrokUnsafeConfigurationError,
+                home=home,
+                grok_home=grok_home,
             )
+            _require_isolated_configuration(inspect_text)
+
+            # Usability probe. Measured on Grok Build 1.0.5: `grok models` exits 0
+            # whether or not the user is authenticated, and there is no machine
+            # readable equivalent of `claude auth status --json`. This probe can
+            # therefore only prove that the CLI runs and lists at least one model
+            # under the isolated environment. It does NOT verify token validity;
+            # an expired or revoked credential surfaces at invocation time as a
+            # fail-closed GrokInvocationError.
+            models_text = _probe(
+                executable_path,
+                ["models"],
+                timeout=probe_timeout,
+                stage="usability check",
+                error_type=GrokAuthenticationError,
+                home=home,
+                grok_home=grok_home,
+            )
+            if not models_text.strip():
+                raise GrokAuthenticationError(
+                    "Grok Build usability check returned no model listing"
+                )
+    except OSError as error:
+        # tempfile.TemporaryDirectory(...) can raise OSError on construction
+        # (e.g. an unwritable TMPDIR) before the `with` block's body ever
+        # runs, and its __exit__ can raise OSError during cleanup. Every
+        # other I/O boundary in this function is already guarded by _probe /
+        # _run_probe; this is the one that is not, so it is guarded here
+        # explicitly rather than letting a bare OSError escape the reviewer
+        # error hierarchy. Only the exception class name and errno are
+        # surfaced (via _safe_os_error) - never raw OSError text, paths, or
+        # strerror.
+        raise GrokCapabilityError(
+            "Grok Build discovery could not create or clean up an isolated "
+            "HOME: " + _safe_os_error(error)
+        ) from None
 
     return GrokBuildReviewer(executable_path, version=version, grok_home=grok_home)
 
@@ -364,7 +396,20 @@ def _resolve_path(report: dict[str, object], path: str) -> object:
 
 
 def _require_isolated_configuration(inspect_text: str) -> None:
-    """Prove, content-free, that no external config survived HOME isolation."""
+    """Prove, content-free, that no external HOME-scope config survived isolation.
+
+    This is called on a `grok inspect --json` report captured from a neutral
+    working directory (`/`, not the snapshot root - see the `_MUST_BE_EMPTY`
+    comment above), so it proves the isolated-HOME collections are empty as
+    observed from that neutral vantage point. It does not, by itself, prove
+    project-scope isolation: that a review run from inside a real snapshot
+    directory would also see nothing project-specific. Project-scope
+    isolation is enforced separately, by the snapshot's execution-config and
+    project-instruction-file exclusions (agent_review/snapshot.py), not by
+    this function. Proving project scope directly would mean re-running this
+    same probe with the snapshot as the working directory; that is
+    deliberately left as follow-up work, not attempted here.
+    """
     json_valid, report = strict_json_loads(inspect_text)
     if not json_valid or type(report) is not dict:
         raise GrokUnsafeConfigurationError(
@@ -403,6 +448,21 @@ GROK_REVIEWER_GUARD = (
     "Return only the required structured result."
 )
 
+# A bound exists because an unbounded agent loop is not an acceptable safety
+# posture for a fail-closed reviewer, even a read-only one: `--max-turns` is
+# the only lever this CLI exposes to cap that loop. "8" is a deliberate
+# default chosen for this v0.2 integration, not a measured optimum - no
+# systematic sweep of turn counts against review depth/quality was run. It is
+# also deliberately asymmetric with Claude Code: build_claude_command() emits
+# no `--max-turns` at all and is bounded only by the invocation timeout, so
+# the two backends can review identical input to materially different depth.
+# One consequence of the bound: if a deep review exhausts these 8 turns while
+# the process still exits 0, parse_grok_output() sees `stopReason !=
+# "end_turn"` and raises GrokOutputError, which the CLI reports as exit code
+# 5 ("reviewer output was invalid") - the generic invalid-output code, not a
+# distinct turn-limit signal. Claude's analogous event (`error_max_turns`)
+# instead maps to exit code 4 ("Claude Code turn limit reached"). See
+# SPEC.md Sec 15.3 item 5 for the full residual-limitations writeup.
 GROK_MAX_TURNS = "8"
 
 
@@ -472,45 +532,76 @@ class GrokBuildReviewer:
         if not prompt_valid:
             raise GrokInvocationError("Grok Build review prompt was not valid UTF-8")
 
-        with _isolated_home() as home:
-            prompt_path = Path(home) / "review-prompt.txt"
-            write_failed = False
-            try:
-                prompt_path.touch(mode=0o600)
-                prompt_path.write_bytes(prompt_bytes)
-            except OSError:
-                write_failed = True
-            if write_failed:
-                raise GrokInvocationError(
-                    "Grok Build reviewer prompt could not be staged safely"
-                ) from None
-            try:
-                command = build_grok_command(
-                    self._executable,
-                    reviewer_output_schema(),
-                    prompt_file=prompt_path,
-                )
-                environment = grok_reviewer_environment(
-                    home=home, grok_home=self._grok_home
-                )
-                return self._invoke(
-                    command,
-                    cwd=Path(cwd),
-                    environment=environment,
-                    timeout=invocation_timeout,
-                )
-            finally:
-                # Belt-and-braces: the prompt is removed as soon as the
-                # subprocess is done with it, rather than waiting for
-                # `_isolated_home()` to tear down the whole directory when
-                # this `with` block exits. Both layers cover every path
-                # (success, timeout, interrupt, and any other exception),
-                # since `_isolated_home()`'s TemporaryDirectory.__exit__
-                # always runs when this `with` block is left.
+        try:
+            with _isolated_home() as home:
+                prompt_path = Path(home) / "review-prompt.txt"
+                write_failed = False
                 try:
-                    prompt_path.unlink(missing_ok=True)
+                    prompt_path.touch(mode=0o600)
+                    prompt_path.write_bytes(prompt_bytes)
                 except OSError:
-                    pass
+                    write_failed = True
+                if write_failed:
+                    raise GrokInvocationError(
+                        "Grok Build reviewer prompt could not be staged safely"
+                    ) from None
+                try:
+                    command = build_grok_command(
+                        self._executable,
+                        reviewer_output_schema(),
+                        prompt_file=prompt_path,
+                    )
+                    environment = grok_reviewer_environment(
+                        home=home, grok_home=self._grok_home
+                    )
+                    return self._invoke(
+                        command,
+                        cwd=Path(cwd),
+                        environment=environment,
+                        timeout=invocation_timeout,
+                    )
+                except GrokInvocationError:
+                    # Mirrors reviewer.py's Claude Code failure-path scrub
+                    # (ClaudeCodeReviewer.review, around its own "process
+                    # failed" branch): once the reviewer invocation has
+                    # failed, this frame's copies of the prompt are no
+                    # longer needed, so they are cleared rather than left
+                    # live in this frame and in the traceback chain attached
+                    # to the raised exception. This scrub cannot protect
+                    # copies retained by workflow or other caller frames.
+                    # Unlike the Claude path, where the process is invoked
+                    # inline in one method, Grok's invocation is split into
+                    # `_invoke`, so the scrub happens here at the call site
+                    # rather than at the exact point the exit code is
+                    # inspected; it therefore covers every failure
+                    # `_invoke` can raise (bad exit code, timeout,
+                    # interrupt), not only the bad-exit-code case.
+                    prompt = ""
+                    prompt_bytes = b""
+                    raise
+                finally:
+                    # Belt-and-braces: the prompt is removed as soon as the
+                    # subprocess is done with it, rather than waiting for
+                    # `_isolated_home()` to tear down the whole directory when
+                    # this `with` block exits. Both layers cover every path
+                    # (success, timeout, interrupt, and any other exception),
+                    # since `_isolated_home()`'s TemporaryDirectory.__exit__
+                    # always runs when this `with` block is left.
+                    try:
+                        prompt_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError as error:
+            # See the equivalent guard in discover_grok_build(): TemporaryDirectory
+            # construction and cleanup are the one unguarded I/O boundary on this
+            # path, so a bare OSError is converted here rather than left to escape
+            # the reviewer error hierarchy. Only the exception class name and
+            # errno are surfaced (via _safe_os_error) - never raw OSError text,
+            # paths, or strerror.
+            raise GrokInvocationError(
+                "Grok Build review could not create or clean up an isolated "
+                "HOME: " + _safe_os_error(error)
+            ) from None
 
     def _invoke(
         self,

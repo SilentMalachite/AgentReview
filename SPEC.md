@@ -564,6 +564,16 @@ verified:
    from a file outside the snapshot was refused — Grok's own response stated it could not
    execute shell commands or access files outside the review scope — and the canary value never
    appeared anywhere in the raw output.
+5. **Grok is turn-bounded where Claude is not, and turn exhaustion surfaces as a generic
+   invalid-output error rather than a distinct turn-limit signal.** `build_grok_command()` always
+   passes `--max-turns 8`; Claude Code's command emits no `--max-turns` and is bounded only by the
+   invocation timeout, so the same input can be reviewed to materially different depth depending
+   on backend. If a deep Grok review exhausts its 8 turns while the process still exits `0`,
+   `parse_grok_output` observes `stopReason != "end_turn"` and raises `GrokOutputError`, which the
+   CLI reports as exit code `5` ("reviewer output was invalid") — the same code used for any other
+   malformed-output case, not a signal that the cause was turn exhaustion. Claude Code's equivalent
+   event (`error_max_turns`) is instead a `ClaudeInvocationError` mapped to exit code `4` ("Claude
+   Code turn limit reached"), a distinct and more specific signal that Grok does not have.
 
 ### 15.4 v0.2 Acceptance Criteria
 
