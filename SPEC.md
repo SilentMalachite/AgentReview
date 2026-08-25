@@ -518,11 +518,17 @@ The review itself runs against the same read-only snapshot used for Claude Code,
   snapshot; and to treat snapshot contents as untrusted evidence.
 
 Grok's raw stdout is decoded as strict UTF-8 and parsed as strict JSON before any field is read.
-A `stopReason` other than `"end_turn"`, a missing or malformed `structuredOutput` object, or any
-extra or missing top-level key is rejected rather than repaired — no lenient "looks like JSON"
-recovery is performed. Findings are then validated by the same provider-neutral
-`validate_findings()` that Claude Code's output goes through (see §12), producing the same
-`ReviewerOutput` / `Finding` representation for both backends.
+Two things are then enforced, and enforced exactly: the envelope's `stopReason` must equal
+`"end_turn"` (any other value, or its absence, is rejected — no lenient "looks like JSON"
+recovery is performed), and the **inner** `structuredOutput` object must contain exactly the key
+set `{"findings"}`. The **outer** envelope's other top-level fields — `sessionId`, `requestId`,
+`usage`, `num_turns`, `total_cost_usd`, `text`, `thought` — are read permissively (`.get()`) and
+are deliberately **not** constrained to an exact key set: they are CLI metadata that may change
+across Grok releases, and pinning them would make the parser brittle and reject a valid response
+after a routine Grok Build update. Only `structuredOutput`, the part the CLI's `--json-schema`
+argument actually constrains, is held to an exact shape. Findings are then validated by the same
+provider-neutral `validate_findings()` that Claude Code's output goes through (see §12),
+producing the same `ReviewerOutput` / `Finding` representation for both backends.
 
 ### 15.3 Residual limitations (measured, not assumed)
 
