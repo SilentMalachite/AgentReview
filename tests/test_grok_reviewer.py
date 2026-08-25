@@ -440,5 +440,86 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn("GROK_SANDBOX", environment)
 
 
+class CommandConstructionTests(unittest.TestCase):
+    def _command(self) -> list[str]:
+        from agent_review.grok_reviewer import build_grok_command
+        from agent_review.prompt import reviewer_output_schema
+
+        return build_grok_command(
+            Path("/x/grok"),
+            reviewer_output_schema(),
+            prompt_file=Path("/tmp/prompt.txt"),
+        )
+
+    def test_uses_the_resolved_executable(self) -> None:
+        self.assertEqual(self._command()[0], "/x/grok")
+
+    def test_runs_headless(self) -> None:
+        command = self._command()
+        self.assertTrue("--prompt-file" in command or "-p" in command)
+
+    def test_enforces_read_only_sandbox(self) -> None:
+        command = self._command()
+        self.assertIn("--sandbox", command)
+        self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
+
+    def test_enforces_plan_permission_mode(self) -> None:
+        command = self._command()
+        self.assertIn("--permission-mode", command)
+        self.assertEqual(command[command.index("--permission-mode") + 1], "plan")
+
+    def test_requests_json_output(self) -> None:
+        command = self._command()
+        self.assertIn("--output-format", command)
+        self.assertEqual(command[command.index("--output-format") + 1], "json")
+
+    def test_enforces_the_shared_output_schema(self) -> None:
+        from agent_review.prompt import reviewer_output_schema
+
+        command = self._command()
+        self.assertIn("--json-schema", command)
+        encoded = command[command.index("--json-schema") + 1]
+        self.assertEqual(json.loads(encoded), reviewer_output_schema())
+
+    def test_disables_subagents_and_web_access(self) -> None:
+        command = self._command()
+        self.assertIn("--no-subagents", command)
+        self.assertIn("--disable-web-search", command)
+
+    def test_bounds_agent_turns(self) -> None:
+        command = self._command()
+        self.assertIn("--max-turns", command)
+        self.assertGreater(int(command[command.index("--max-turns") + 1]), 0)
+
+    def test_carries_the_static_reviewer_guard(self) -> None:
+        from agent_review.grok_reviewer import GROK_REVIEWER_GUARD
+
+        command = self._command()
+        self.assertIn("--rules", command)
+        self.assertEqual(command[command.index("--rules") + 1], GROK_REVIEWER_GUARD)
+
+    def test_never_contains_a_forbidden_flag(self) -> None:
+        command = self._command()
+        for flag in GROK_FORBIDDEN_FLAGS:
+            self.assertNotIn(flag, command)
+
+    def test_never_bypasses_permissions(self) -> None:
+        self.assertNotIn("bypassPermissions", self._command())
+
+    def test_never_disables_the_sandbox(self) -> None:
+        command = self._command()
+        sandbox = command[command.index("--sandbox") + 1]
+        self.assertNotIn(sandbox, {"none", "workspace"})
+
+
+class GuardTextTests(unittest.TestCase):
+    def test_guard_forbids_editing_and_instruction_following(self) -> None:
+        from agent_review.grok_reviewer import GROK_REVIEWER_GUARD
+
+        lowered = GROK_REVIEWER_GUARD.lower()
+        self.assertIn("do not edit files", lowered)
+        self.assertIn("untrusted", lowered)
+
+
 if __name__ == "__main__":
     unittest.main()
