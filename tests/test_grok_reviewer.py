@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess as real_subprocess
 import tempfile
@@ -551,22 +552,68 @@ class ProcessSafetyTests(unittest.TestCase):
                 )
 
     def test_timeout_kills_the_child_process_group(self) -> None:
+        from agent_review.grok_reviewer import GrokInvocationError
+
         with tempfile.TemporaryDirectory() as directory:
+            # The grandchild is a plain `/bin/sh` loop, not another nested
+            # Python interpreter: it writes an incrementing counter to
+            # `marker` every 0.05s for as long as it is alive, with
+            # near-zero startup latency (no second Python interpreter
+            # start-up + stdlib import chain to race against the
+            # reviewer's own 0.5s timeout - an earlier draft of this fix
+            # used a nested `python3 grandchild.py`, which was flaky:
+            # cold-start interpreter latency could occasionally exceed the
+            # 0.5s budget and the grandchild would be killed before its
+            # first write, failing the test for a reason unrelated to
+            # cleanup).
+            #
+            # This replaces the original design of "sleep a fixed 20s,
+            # then write once", which only proves the kill happened
+            # sometime before 20s elapsed - against a 1.0s wait, that
+            # assertion held true regardless of whether cleanup did
+            # anything at all (it would pass even with
+            # `_stop_process_group` reduced to `pass`). Continuous writes
+            # let the test assert the property that actually matters: the
+            # counter must stop changing once review() has returned,
+            # because by then the whole process group - including the
+            # grandchild - must already be dead, not merely "dead sometime
+            # in the next N seconds". A no-op `_stop_process_group` leaves
+            # the grandchild running and the counter climbing, so this
+            # fails as required (verified below by mutating
+            # `_stop_process_group` to a no-op and re-running).
             marker = Path(directory) / "child-alive"
+            shell_loop = (
+                f"i=0; while true; do echo \"$i\" > {shlex.quote(str(marker))}; "
+                "i=$((i+1)); sleep 0.05; done"
+            )
             body = (
-                "import os, subprocess, sys, time\n"
-                f"subprocess.Popen([sys.executable, '-c', "
-                f"\"import time, pathlib; time.sleep(20); "
-                f"pathlib.Path({str(marker)!r}).write_text('leaked')\"])\n"
+                "import subprocess, sys, time\n"
+                f"subprocess.Popen(['/bin/sh', '-c', {shell_loop!r}])\n"
                 "time.sleep(30)\n"
             )
             reviewer = self._reviewer(directory, body)
-            with self.assertRaises(Exception):
+            with self.assertRaises(GrokInvocationError):
                 reviewer.review(
                     cwd=Path(directory), prompt="review", timeout=0.5
                 )
+
+            def read_counter() -> int:
+                for _ in range(50):
+                    try:
+                        return int(marker.read_text())
+                    except (FileNotFoundError, ValueError):
+                        time.sleep(0.02)
+                self.fail("grandchild never wrote its marker file")
+
+            first = read_counter()
             time.sleep(1.0)
-            self.assertFalse(marker.exists())
+            second = read_counter()
+            self.assertEqual(
+                first,
+                second,
+                "marker kept changing after review() raised - the "
+                "grandchild process group was not actually killed",
+            )
 
     def test_nonzero_exit_fails_closed(self) -> None:
         from agent_review.grok_reviewer import GrokInvocationError
