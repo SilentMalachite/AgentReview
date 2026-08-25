@@ -1508,5 +1508,49 @@ class FakeClaudeIntegrationTests(unittest.TestCase):
             )
 
 
+class ReviewerDispatchTests(unittest.TestCase):
+    def test_claude_backend_dispatches_to_claude_discovery(self) -> None:
+        from agent_review.models import ReviewerBackend
+        from agent_review.workflow import discover_reviewer
+
+        with mock.patch(
+            "agent_review.workflow.discover_claude_code",
+            return_value="claude-reviewer",
+        ) as discovery:
+            self.assertEqual(
+                discover_reviewer(ReviewerBackend.CLAUDE), "claude-reviewer"
+            )
+        discovery.assert_called_once_with()
+
+    def test_grok_backend_dispatches_to_grok_discovery(self) -> None:
+        from agent_review.models import ReviewerBackend
+        from agent_review.workflow import discover_reviewer
+
+        with mock.patch(
+            "agent_review.workflow.discover_grok_build",
+            return_value="grok-reviewer",
+        ) as discovery:
+            self.assertEqual(
+                discover_reviewer(ReviewerBackend.GROK), "grok-reviewer"
+            )
+        discovery.assert_called_once_with()
+
+    def test_no_automatic_fallback_between_backends(self) -> None:
+        from agent_review.models import ReviewerBackend
+        from agent_review.reviewer import ReviewerExecutableNotFound
+        from agent_review.workflow import discover_reviewer
+
+        with mock.patch(
+            "agent_review.workflow.discover_grok_build",
+            side_effect=ReviewerExecutableNotFound("missing"),
+        ):
+            with mock.patch(
+                "agent_review.workflow.discover_claude_code"
+            ) as claude:
+                with self.assertRaises(ReviewerExecutableNotFound):
+                    discover_reviewer(ReviewerBackend.GROK)
+        claude.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

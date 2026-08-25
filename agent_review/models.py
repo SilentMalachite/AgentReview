@@ -8,6 +8,11 @@ class ReviewMode(StrEnum):
     DEEP = "deep"
 
 
+class ReviewerBackend(StrEnum):
+    CLAUDE = "claude"
+    GROK = "grok"
+
+
 class Severity(StrEnum):
     CRITICAL = "CRITICAL"
     HIGH = "HIGH"

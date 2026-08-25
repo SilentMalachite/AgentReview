@@ -16,7 +16,15 @@ from .git_context import (
     isolated_git_session,
     resolve_scope,
 )
-from .models import CoverageReport, FindingRecord, ReviewerOutput, ReviewMode, ReviewRun
+from .models import (
+    CoverageReport,
+    FindingRecord,
+    ReviewerBackend,
+    ReviewerOutput,
+    ReviewMode,
+    ReviewRun,
+)
+from .grok_reviewer import discover_grok_build
 from .prompt import build_brief, build_reviewer_prompt
 from .reviewer import Reviewer, discover_claude_code
 from .snapshot import (
@@ -110,6 +118,7 @@ class ReviewRequest:
     known_concerns: tuple[str, ...] = ()
     timeout: float = DEFAULT_REVIEW_TIMEOUT
     output_dir: Path | None = None
+    reviewer_backend: ReviewerBackend = ReviewerBackend.CLAUDE
 
     def __post_init__(self) -> None:
         timeout = self.timeout
@@ -122,6 +131,9 @@ class ReviewRequest:
             raise ValueError("review timeout must be a positive finite number")
         object.__setattr__(self, "repo", Path(self.repo))
         object.__setattr__(self, "mode", ReviewMode(self.mode))
+        object.__setattr__(
+            self, "reviewer_backend", ReviewerBackend(self.reviewer_backend)
+        )
         object.__setattr__(self, "timeout", float(timeout))
         if self.output_dir is not None:
             object.__setattr__(self, "output_dir", Path(self.output_dir))
@@ -155,6 +167,17 @@ class ReviewRequest:
             "Review the Git scope selected by the requested range and path filters, "
             "and report only material defects supported by evidence."
         )
+
+
+def discover_reviewer(backend: ReviewerBackend) -> Reviewer:
+    """Resolve exactly the requested reviewer backend. Never fall back."""
+
+    selected = ReviewerBackend(backend)
+    if selected is ReviewerBackend.CLAUDE:
+        return discover_claude_code()
+    if selected is ReviewerBackend.GROK:
+        return discover_grok_build()
+    raise AssertionError("unreachable reviewer backend")
 
 
 def create_review_run(
@@ -259,7 +282,11 @@ def _run_review_in_session(
     included = filter_sensitive_review_paths(scope, requested_context)
     diff = build_diff(scope, included.diff_paths)
 
-    selected_reviewer = reviewer if reviewer is not None else discover_claude_code()
+    selected_reviewer = (
+        reviewer
+        if reviewer is not None
+        else discover_reviewer(request.reviewer_backend)
+    )
     selected_store = (
         store
         if store is not None

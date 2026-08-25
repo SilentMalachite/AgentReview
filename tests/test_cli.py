@@ -1130,5 +1130,69 @@ class NeutralReviewerErrorTests(unittest.TestCase):
         self.assertTrue(issubclass(ClaudeInvocationError, ReviewerInvocationError))
 
 
+class ReviewerSelectionTests(unittest.TestCase):
+    def _captured_request(self, argv: list[str]):
+        captured: dict[str, object] = {}
+
+        def fake_run_review(request, notify=None):
+            captured["request"] = request
+            raise SystemExit(0)
+
+        with mock.patch("agent_review.cli.run_review", fake_run_review):
+            with self.assertRaises(SystemExit):
+                main(argv)
+        return captured["request"]
+
+    def test_default_reviewer_is_claude(self) -> None:
+        from agent_review.models import ReviewerBackend
+
+        request = self._captured_request(["quick", "--repo", "."])
+        self.assertIs(request.reviewer_backend, ReviewerBackend.CLAUDE)
+
+    def test_explicit_claude_reviewer(self) -> None:
+        from agent_review.models import ReviewerBackend
+
+        request = self._captured_request(
+            ["quick", "--repo", ".", "--reviewer", "claude"]
+        )
+        self.assertIs(request.reviewer_backend, ReviewerBackend.CLAUDE)
+
+    def test_explicit_grok_reviewer(self) -> None:
+        from agent_review.models import ReviewerBackend
+
+        request = self._captured_request(
+            ["quick", "--repo", ".", "--reviewer", "grok"]
+        )
+        self.assertIs(request.reviewer_backend, ReviewerBackend.GROK)
+
+    def test_grok_reviewer_available_for_all_modes(self) -> None:
+        from agent_review.models import ReviewerBackend
+
+        for mode in ("quick", "milestone", "deep"):
+            request = self._captured_request(
+                [mode, "--repo", ".", "--reviewer", "grok"]
+            )
+            self.assertIs(request.reviewer_backend, ReviewerBackend.GROK)
+
+    def test_unknown_reviewer_is_rejected(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                main(["quick", "--repo", ".", "--reviewer", "gemini"])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_auto_reviewer_is_rejected(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                main(["quick", "--repo", ".", "--reviewer", "auto"])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_verify_has_no_reviewer_flag(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                main(["verify", "run.json", "AR-001", "--reviewer", "grok"])
+        self.assertEqual(raised.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

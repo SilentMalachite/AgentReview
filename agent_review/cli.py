@@ -37,7 +37,7 @@ from .git_context import (
     ReviewRangeUnavailable,
     UnresolvedMergeConflictError,
 )
-from .models import ReviewMode, Verdict
+from .models import ReviewMode, ReviewerBackend, Verdict
 from .reviewer import (
     ClaudeAuthenticationError,
     ClaudeCapabilityError,
@@ -105,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
     review_parent.add_argument(
         "--concern", dest="concerns", action="append", default=[]
     )
+    review_parent.add_argument(
+        "--reviewer",
+        choices=[backend.value for backend in ReviewerBackend],
+        default=ReviewerBackend.CLAUDE.value,
+    )
     review_parent.add_argument("--timeout", type=_positive_timeout)
     review_parent.add_argument("--output-dir")
 
@@ -159,6 +164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_dir=(
                     Path(args.output_dir) if args.output_dir is not None else None
                 ),
+                reviewer_backend=ReviewerBackend(args.reviewer),
             )
             paths = run_review(request, notify=_print_notice)
             store = _store_for_run_json(paths.json_path)
