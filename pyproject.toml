@@ -1,6 +1,6 @@
 [project]
 name = "agent-review"
-version = "0.2.0"
+version = "0.3.0"
 description = "Independent local code review by Claude Code or Grok Build for agent-driven development"
 requires-python = ">=3.11"
 dependencies = []

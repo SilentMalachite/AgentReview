@@ -7,7 +7,7 @@ This file records the notable changes to AgentReview.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-08-26
 
 ### Added
 
@@ -174,6 +174,6 @@ follows [Semantic Versioning](https://semver.org/).
   be forgotten at a call site was removed, and the docstring states the semantics that a marker
   records only the existence of a directory and not its contents (`3d8530d`)
 
-[Unreleased]: https://github.com/SilentMalachite/AgentReview/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.2.0
 [0.1.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.1.0
