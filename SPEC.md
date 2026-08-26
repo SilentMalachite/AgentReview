@@ -302,7 +302,8 @@ AgentReview must produce useful errors for at least:
 - unavailable review range;
 - an empty review scope after safety filtering;
 - unresolved merge conflicts;
-- test/validation failure.
+- test/validation failure;
+- a success summary that standard output's encoding cannot represent.
 
 Reviewer failure must not damage the working tree.
 
@@ -323,6 +324,15 @@ An error carrying neither renders exactly as its fixed sentence. The distinction
 to preserve is specifically between "the installed reviewer CLI cannot prove the safety contract"
 and "the code under review is carrying configuration that survived isolation" — both fail closed
 as the same exception type, but they call for completely different operator responses.
+
+Reporting a success is itself allowed to fail, and must not be reported as a failed run.
+`--format md` (§11) writes non-ASCII content, so an ASCII stdout encoding makes the write
+impossible. Standard output is left empty rather than partially written, and the command exits
+`9` with `recovery_json` naming the artifact. This is deliberately not folded into the artifact
+codes `6` and `7`: the artifact is intact and the run is complete — by the time standard output
+is written, `verify` and `finalize` have already committed the new generation — so the operator
+must read that artifact rather than repeat the command, which would fail as already verified or
+already complete.
 
 ## 10. Review Artifact
 
@@ -361,6 +371,12 @@ Results:
 
 Coverage must be persisted in both JSON and Markdown so a zero-finding result cannot hide omitted review scope.
 
+The artifact never records its own location. The `## Artifact` section naming the JSON and
+Markdown paths belongs to the `--format md` standard output (§11) and must not be added to the
+rendering written to disk: a file that states its own absolute path starts lying the moment it is
+moved or copied, and the on-disk Markdown is compared against a re-render of the JSON to detect
+drift.
+
 ## 11. CLI / Skill Interface
 
 The conceptual user interface should support:
@@ -373,6 +389,22 @@ agent-review deep
 
 As of v0.2, each of these accepts `--reviewer {claude,grok}`, defaulting to `claude` when
 omitted. See §15.1 for the full reviewer-selection contract.
+
+Every command — `quick`, `milestone`, `deep`, `verify`, and `finalize` — accepts
+`--format {json,md}`. It selects the success output on standard output and leaves artifact
+contents and every pre-existing failure — message, `reason=` slug, and exit code — identical for
+both values. `json` emits the machine-readable summary (`generation`, `json_path`,
+`markdown_path`, `run_id`, `status`); `md` emits the artifact's Markdown rendering verbatim,
+followed by an `## Artifact` section carrying the same paths.
+
+The `json` summary is ASCII by construction; the Markdown one is not. `md` therefore has one
+outcome `json` does not: if stdout's encoding cannot represent the rendering, nothing is written
+to standard output and the command exits `9` with `recovery_json` (see §9).
+
+**The default is `json`, and that default is part of the skill contract.** The primary agent
+reads `json_path` from standard output to drive `verify` and `finalize` (SKILL.md step 6), so a
+release must not change which format is emitted when `--format` is omitted. `md` is a
+human-facing convenience, not a pipeline format.
 
 Exact integration syntax depends on the primary agent's skill mechanism; in Codex it is the Codex skill mechanism.
 

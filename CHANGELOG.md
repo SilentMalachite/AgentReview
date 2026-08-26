@@ -7,6 +7,28 @@ This file records the notable changes to AgentReview.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `--format {json,md}` on `quick`, `milestone`, `deep`, `verify`, and `finalize`. Markdown was
+  already produced as an artifact next to every JSON review; what is new is that the same
+  rendering can now be selected for standard output instead of the one-line JSON summary. With
+  `--format md`, standard output is the artifact `.md` verbatim followed by an `## Artifact`
+  section carrying the JSON and Markdown paths, so a reviewer's findings can be read in the
+  terminal without opening a file. The default remains `json`, unchanged byte for byte, because
+  the skill pipeline reads `json_path` from it (SKILL.md step 6); `--format` selects the success
+  output only, and leaves artifacts and every pre-existing failure — message, `reason=` slug, and
+  exit code — untouched
+- Exit code `9`, reported when `--format md` cannot be encoded by stdout's encoding. Unlike the
+  JSON summary, which is ASCII by construction, the Markdown rendering carries reviewer prose and
+  repository paths verbatim, so an ASCII stdout (`LC_ALL=C`, `PYTHONIOENCODING=ascii`) cannot
+  write it. Standard output is left empty rather than partially written, and stderr names the
+  artifact through the existing `recovery_json` channel. The distinction matters most for
+  `verify` and `finalize`: the new generation is durably committed before standard output is
+  written, so this is a printing failure over completed work, not a failed run — repeating the
+  command would fail as already verified or already complete
+
 ## [0.3.0] - 2026-08-26
 
 ### Added

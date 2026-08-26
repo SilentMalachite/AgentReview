@@ -295,11 +295,28 @@ checks when a required capability cannot be confirmed.
 ## Artifacts, verification, and finalization
 
 By default, a JSON file and a Markdown file with the same basename are created in the target
-repository's `.agent-review/reviews/`. On success, standard output is JSON containing
+repository's `.agent-review/reviews/`. On success, standard output defaults to JSON containing
 `json_path`, `markdown_path`, `run_id`, `generation`, and `status`. The artifact's `coverage`
 records the requested paths, the reviewed paths actually handed to the reviewer, and the excluded
 paths with their reasons. If the reviewed paths are empty after the safety filters, AgentReview
 stops before launching the reviewer and produces no success artifact.
+
+`quick`, `milestone`, `deep`, `verify`, and `finalize` accept `--format {json,md}`, which selects
+the success output on standard output. The default is `json`. `--format md`
+prints exactly the same content as the artifact `.md`, followed by an `## Artifact` section
+carrying the JSON and Markdown paths, so the five values above are present in either format. Use
+`md` when a human is reading the terminal, and leave the default in place for the skill pipeline,
+which reads `json_path` out of the JSON (see [SKILL.md](SKILL.md) step 6). Every failure that
+already exists is unaffected: standard output stays empty and the stderr message, `reason=` slug,
+and exit code are identical in both formats. `md` adds one outcome of its own, described next.
+
+The JSON summary is pure ASCII by construction, but the Markdown rendering is not — it carries
+reviewer prose and repository paths verbatim. If stdout's encoding cannot represent them
+(`LC_ALL=C`, or `PYTHONIOENCODING=ascii`), `--format md` writes nothing to standard output and
+exits `9` with `recovery_json` naming the artifact. Only the printing failed: the artifact is on
+disk and current, and for `verify` and `finalize` the new generation was already committed before
+standard output was written. Read that artifact rather than repeating the command, and re-run
+with the default `--format json`, or under a UTF-8 locale, when a printable summary is needed.
 
 The JSON is the single source of truth. The Markdown is a human-readable derivative of the same
 generation; the JSON starts at generation `1` and increments on each `verify` and `finalize`. If
@@ -350,12 +367,17 @@ required validation has completed.
 | `6` | A safety-invariant violation in the snapshot, fingerprint, or artifact path/durability. For ordinary safety-invariant errors, `reason` is one of `SnapshotError`, `SensitiveContextError`, `InvalidContextPathError`, `UnsupportedScopedFileError`, `SnapshotCleanupError`, `SnapshotPreparationError`, `PostReviewFingerprintError`, `WorkingScopeVerificationError`, `WorkingTreeChangedError`, or `ArtifactSafetyError`. For `WorkingTreeChangedError`, the changed components are shown — for example `changed=status,unstaged` — only when they could be determined safely. | Check symlinks, changes to the original tree, a safe output destination, and the required platform capabilities, and stay stopped until the cause is removed. |
 | `7` | An artifact, verification, or Markdown-synchronization gate error. For ordinary artifact-gate errors, `reason` is one of `ArtifactError`, `ArtifactExistsError`, `ArtifactFormatError`, `ArtifactConflictError`, `ArtifactCompleteError`, `UnknownFindingError`, `AlreadyVerifiedError`, `VerificationIncompleteError`, `InvalidVerdictError`, `InvalidActionError`, `PendingVerificationError`, or `InvalidValidationError`. | Check the finding ID, unverified findings, `NO_CHANGE` for `INVALID`, and the JSON/Markdown pair. |
 | `8` | Validation was `FAIL` | The failure is already recorded in the JSON. Fix the cause and do not treat the work as complete until the required validation has finished. |
+| `9` | The `--format md` rendering could not be encoded by stdout's encoding | Only the printing of the summary failed. The command itself completed, and the artifact named by `recovery_json` is current; standard output was left empty rather than partially written. Read that artifact instead of repeating the command, and re-run with the default `--format json` or under a UTF-8 locale when a printable summary is needed. |
 
 If stderr contains `recovery_json`, that JSON is a candidate source of truth that may already have
 been written. Do not delete or hand-edit it; first check the generation, the verification state of
 the findings, and the validation state. Passing that absolute JSON path to the next appropriate
 `verify` or `finalize` re-renders a missing or mismatched Markdown on load. Because a failed
 update may already be reflected in the JSON, do not repeat the same update without checking.
+
+Exit `9` is the one case where that JSON is not merely a candidate. The update completed and the
+artifact is authoritative; only the summary could not be printed. Read it and continue, rather
+than repeating a command that would now fail as already verified or already complete.
 
 Exit codes `4` and `5` are reported the same way regardless of which `--reviewer` you selected:
 a Grok Build discovery, authentication, capability, launch, timeout, interrupt, platform, or

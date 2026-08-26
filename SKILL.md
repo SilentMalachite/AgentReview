@@ -34,7 +34,7 @@ Resolve and set two paths independently before invoking the CLI: `AGENT_REVIEW_S
    AgentReview stops with an error rather than silently trying the other backend — re-run with a
    different `--reviewer` if needed.
 5. Only after findings are returned, read [the finding verification procedure](references/verification.md).
-6. Set `AGENT_REVIEW_RUN_JSON` to the actual absolute `json_path` emitted by the review. Verify every finding independently against code, applicable specification/plan/ADR, and tests. Record each decision with `verify`:
+6. Set `AGENT_REVIEW_RUN_JSON` to the actual absolute `json_path` emitted by the review. That value comes from the JSON standard output, which is what `--format` emits by default, so do not pass `--format md` anywhere in this pipeline; it is a human-readable rendering for a person reading the terminal, not a machine-readable input. Verify every finding independently against code, applicable specification/plan/ADR, and tests. Record each decision with `verify`:
 
    ```bash
    "${AGENT_REVIEW_SKILL_DIR}/scripts/agent-review" verify "${AGENT_REVIEW_RUN_JSON}" FINDING_ID --verdict VALID --evidence "path:line" --reasoning "verified reason" --action "smallest action"

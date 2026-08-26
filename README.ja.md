@@ -258,7 +258,11 @@ fail closed します。
 
 ## 成果物、検証、確定
 
-既定では対象リポジトリの `.agent-review/reviews/` に、同じ basename の JSON と Markdown を作成します。成功時の標準出力は、`json_path`、`markdown_path`、`run_id`、`generation`、`status` を含む JSON です。成果物の `coverage` には requested paths、実際に reviewer へ渡した reviewed paths、除外した path と理由が記録されます。安全フィルタ後に reviewed paths が空なら reviewer 起動前に停止し、成功成果物は作りません。
+既定では対象リポジトリの `.agent-review/reviews/` に、同じ basename の JSON と Markdown を作成します。成功時の標準出力は、既定では `json_path`、`markdown_path`、`run_id`、`generation`、`status` を含む JSON です。成果物の `coverage` には requested paths、実際に reviewer へ渡した reviewed paths、除外した path と理由が記録されます。安全フィルタ後に reviewed paths が空なら reviewer 起動前に停止し、成功成果物は作りません。
+
+`quick`、`milestone`、`deep`、`verify`、`finalize` は `--format {json,md}` を受け付けます。これは成功時の標準出力を選ぶものです。既定は `json` です。`--format md` は成果物 `.md` と一字一句同じ内容を出力し、そのあとに JSON と Markdown の path を持つ `## Artifact` 節を付けます。したがって上記 5 つの値はどちらの形式にも含まれます。人が端末で読む場合は `md` を使い、skill のパイプラインでは既定のままにしてください。skill は JSON から `json_path` を読み取ります（[SKILL.md](SKILL.md) 手順 6）。既存の失敗はいずれも影響を受けません。標準出力は空のままで、stderr の文言、`reason=` slug、exit code はどちらの形式でも同一です。`md` にだけある結果が 1 つあり、次に説明します。
+
+JSON summary は構造上つねに ASCII ですが、Markdown rendering はそうではありません。reviewer の文章とリポジトリの path をそのまま含むためです。stdout の encoding がそれらを表現できない場合（`LC_ALL=C` や `PYTHONIOENCODING=ascii`）、`--format md` は標準出力に何も書かず、成果物を指す `recovery_json` を付けて exit `9` で終了します。失敗したのは表示だけです。成果物はディスク上にあり最新で、`verify` と `finalize` では標準出力を書く前に新しい generation が確定済みです。コマンドを繰り返さずその成果物を読み、表示可能な summary が必要なら既定の `--format json` か UTF-8 locale で再実行してください。
 
 JSON が唯一の正本です。Markdown は同じ generation の人間向け派生物で、JSON の初期 generation は `1`、各 `verify` と `finalize` で増加します。Markdown が欠落または JSON と不一致なら、次に JSON を読み込む `verify` または `finalize` が正本から再 render します。
 
@@ -299,8 +303,11 @@ validation が失敗または未完了なら `--validation-result FAIL` を記�
 | `6` | snapshot、fingerprint、artifact path/durability などの safety invariant 違反。通常の safety invariant エラーでは `reason` に `SnapshotError`、`SensitiveContextError`、`InvalidContextPathError`、`UnsupportedScopedFileError`、`SnapshotCleanupError`、`SnapshotPreparationError`、`PostReviewFingerprintError`、`WorkingScopeVerificationError`、`WorkingTreeChangedError`、`ArtifactSafetyError` のいずれかを表示します。`WorkingTreeChangedError` では、安全に確認できた場合だけ `changed=status,unstaged` のように変化した構成要素を表示します。 | symlink、元ツリー変化、安全な出力先、必要 platform capability を確認し、原因を除くまで停止します。 |
 | `7` | artifact、verification、Markdown 同期 gate のエラー。通常の artifact gate エラーでは `reason` に `ArtifactError`、`ArtifactExistsError`、`ArtifactFormatError`、`ArtifactConflictError`、`ArtifactCompleteError`、`UnknownFindingError`、`AlreadyVerifiedError`、`VerificationIncompleteError`、`InvalidVerdictError`、`InvalidActionError`、`PendingVerificationError`、`InvalidValidationError` のいずれかを表示します。 | finding ID、未検証状態、`INVALID` の `NO_CHANGE`、JSON/Markdown pair を確認します。 |
 | `8` | validation が `FAIL` | 失敗は JSON に記録済みです。原因を修正し、必須 validation を完了するまで完了扱いにしません。 |
+| `9` | `--format md` の rendering を stdout の encoding が表現できない | 失敗したのは summary の表示だけです。コマンド自体は完了しており、`recovery_json` が指す成果物は最新です。標準出力は部分書き込みではなく空のままです。コマンドを繰り返さずその成果物を読み、表示可能な summary が必要なら既定の `--format json` か UTF-8 locale で再実行します。 |
 
 stderr に `recovery_json` がある場合、その JSON は書き込み済みの可能性がある正本候補です。削除や手編集をせず、まず generation、finding の検証状態、validation 状態を確認してください。次の適切な `verify` または `finalize` でその絶対 JSON path を指定すると、読み込み時に欠落・不一致の Markdown を再 render します。失敗した更新が JSON へ反映済みの場合があるため、同じ更新を確認なしに繰り返さないでください。
+
+exit `9` だけは、その JSON が「候補」ではありません。更新は完了しており、成果物が正本です。表示できなかったのは summary だけなので、それを読んで先に進んでください。コマンドを繰り返すと already verified / already complete で失敗します。
 
 exit code `4` と `5` は、選択した `--reviewer` によらず同じ形で報告されます。Grok Build の
 discovery、認証、capability、起動、timeout、interrupt、platform、structured output の失敗は、

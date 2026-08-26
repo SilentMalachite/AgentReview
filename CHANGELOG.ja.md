@@ -9,6 +9,27 @@ AgentReview の主要な変更を記録します。
 形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従い、バージョニングは
 [Semantic Versioning](https://semver.org/lang/ja/) に従います。
 
+## [Unreleased]
+
+### Added
+
+- `quick`、`milestone`、`deep`、`verify`、`finalize` に `--format {json,md}` を追加しました。
+  Markdown はもともとすべての JSON レビューの隣に成果物として生成されていました。新しいのは、
+  その同じ rendering を 1 行 JSON summary の代わりに標準出力へ選べるようになった点です。
+  `--format md` を指定すると、標準出力は成果物 `.md` と一字一句同じ内容に、JSON と Markdown の
+  path を持つ `## Artifact` 節を続けたものになります。ファイルを開かずに端末で finding を
+  読めます。既定は `json` のままでバイト単位で不変です。skill のパイプラインがそこから
+  `json_path` を読み取るためです（SKILL.md 手順 6）。`--format` が変えるのは成功時の標準出力
+  だけで、成果物と既存の失敗（文言、`reason=` slug、exit code）には影響しません
+- exit code `9` を追加しました。`--format md` を stdout の encoding が表現できない場合に
+  報告します。JSON summary は構造上つねに ASCII ですが、Markdown rendering は reviewer の文章と
+  リポジトリの path をそのまま含むため、ASCII stdout（`LC_ALL=C`、`PYTHONIOENCODING=ascii`）
+  では書き出せません。標準出力は部分書き込みではなく空のままとし、stderr は既存の
+  `recovery_json` channel で成果物を示します。この区別がとくに効くのは `verify` と `finalize`
+  です。標準出力を書く時点で新しい generation は確定済みのため、これは失敗した実行ではなく
+  完了した作業の表示失敗です。コマンドを繰り返すと already verified / already complete で
+  失敗します
+
 ## [0.3.0] - 2026-08-26
 
 ### Added
