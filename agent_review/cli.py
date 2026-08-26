@@ -27,6 +27,7 @@ from .artifact import (
     UnknownFindingError,
     ValidationFailedError,
     VerificationIncompleteError,
+    render_cli_markdown,
 )
 from .git_context import (
     GitCommandError,
@@ -87,6 +88,20 @@ def _positive_timeout(value: str) -> float:
     return parsed
 
 
+class _MarkdownStdoutEncodingError(Exception):
+    """Markdown standard output exceeded what stdout's encoding can represent.
+
+    Raised only by the Markdown branch of ``_print_success``. It carries the
+    artifact's JSON path because the run itself already succeeded: by the time
+    stdout is written, ``verify`` and ``finalize`` have durably committed the
+    new generation, so the caller needs the artifact, not a retry.
+    """
+
+    def __init__(self, json_path: Path) -> None:
+        super().__init__("Markdown standard output could not be encoded")
+        self.json_path = json_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-review")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -113,10 +128,18 @@ def build_parser() -> argparse.ArgumentParser:
     review_parent.add_argument("--timeout", type=_positive_timeout)
     review_parent.add_argument("--output-dir")
 
-    for mode in ("quick", "milestone", "deep"):
-        subparsers.add_parser(mode, parents=[review_parent])
+    format_parent = argparse.ArgumentParser(add_help=False)
+    format_parent.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("json", "md"),
+        default="json",
+    )
 
-    verify_parser = subparsers.add_parser("verify")
+    for mode in ("quick", "milestone", "deep"):
+        subparsers.add_parser(mode, parents=[review_parent, format_parent])
+
+    verify_parser = subparsers.add_parser("verify", parents=[format_parent])
     verify_parser.add_argument("run_json")
     verify_parser.add_argument("finding_id")
     verify_parser.add_argument(
@@ -126,7 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--reasoning", required=True)
     verify_parser.add_argument("--action", required=True)
 
-    finalize_parser = subparsers.add_parser("finalize")
+    finalize_parser = subparsers.add_parser("finalize", parents=[format_parent])
     finalize_parser.add_argument("run_json")
     finalize_parser.add_argument(
         "--validation-command",
@@ -169,7 +192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             paths = run_review(request, notify=_print_notice)
             store = _store_for_run_json(paths.json_path)
             state = store.load(paths)
-            _print_success(paths, state)
+            _print_success(paths, state, args.output_format)
             return 0
 
         run_json = Path(os.path.abspath(args.run_json))
@@ -192,7 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:  # argparse requires a known subcommand.
             raise AssertionError("unreachable command")
-        _print_success(paths, state)
+        _print_success(paths, state, args.output_format)
         return 0
     except ReviewerOutputError as error:
         _print_error("reviewer output was invalid" + _render_diagnostic(error))
@@ -313,6 +336,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ArtifactError as error:
         _print_error("artifact gate failed" + _render_reason(error))
         return 7
+    except _MarkdownStdoutEncodingError as error:
+        _print_recovery_error(
+            "Markdown standard output could not be encoded", error.json_path
+        )
+        return 9
 
 
 def _store_for_run_json(run_json: Path) -> ArtifactStore:
@@ -320,7 +348,23 @@ def _store_for_run_json(run_json: Path) -> ArtifactStore:
     return ArtifactStore(absolute.parent, output_dir=absolute.parent)
 
 
-def _print_success(paths: ArtifactPaths, state: ArtifactState) -> None:
+def _print_success(
+    paths: ArtifactPaths,
+    state: ArtifactState,
+    output_format: str = "json",
+) -> None:
+    if output_format == "md":
+        # The JSON branch below is ASCII by construction (ensure_ascii=True);
+        # the Markdown branch is not, because the artifact rendering carries
+        # reviewer prose and repository paths verbatim. Under an ASCII stdout
+        # encoding the write raises, and an uncaught raise here would report a
+        # run that in fact completed as a traceback.
+        try:
+            sys.stdout.write(render_cli_markdown(paths, state))
+        except UnicodeEncodeError as error:
+            raise _MarkdownStdoutEncodingError(paths.json_path) from error
+        return
+
     print(
         json.dumps(
             {

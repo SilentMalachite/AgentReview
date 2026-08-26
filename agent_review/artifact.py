@@ -350,6 +350,19 @@ def render_markdown(state: ArtifactState) -> str:
     return "\n".join(lines)
 
 
+def render_cli_markdown(paths: ArtifactPaths, state: ArtifactState) -> str:
+    """Render the success summary as Markdown, mirroring the JSON stdout keys."""
+
+    lines = [
+        "",
+        "## Artifact",
+        f"JSON path: {_safe_inline(str(paths.json_path))}",
+        f"Markdown path: {_safe_inline(str(paths.markdown_path))}",
+        "",
+    ]
+    return render_markdown(state) + "\n".join(lines)
+
+
 def record_verification(
     run: ReviewRun,
     finding_id: str,

@@ -20,6 +20,7 @@ from agent_review.artifact import (
     ArtifactRenderError,
     ArtifactSafetyError,
     ArtifactState,
+    ArtifactStore,
     InvalidActionError,
     InvalidValidationError,
     InvalidVerdictError,
@@ -27,6 +28,7 @@ from agent_review.artifact import (
     UnknownFindingError,
     ValidationFailedError,
     VerificationIncompleteError,
+    render_cli_markdown,
 )
 from agent_review.cli import build_parser, main
 from agent_review.git_context import (
@@ -40,8 +42,11 @@ from agent_review.git_context import (
 from agent_review.models import (
     CoverageReport,
     DroppedPath,
+    Finding,
+    FindingRecord,
     ReviewMode,
     ReviewRun,
+    Severity,
     Verdict,
 )
 from agent_review.reviewer import (
@@ -180,6 +185,56 @@ class BuildParserTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, 2)
 
+    def test_every_command_defaults_to_json_and_accepts_only_json_or_md(self) -> None:
+        parser = build_parser()
+        commands = (
+            ["quick", "--repo", "."],
+            ["milestone", "--repo", "."],
+            ["deep", "--repo", "."],
+            [
+                "verify",
+                "run.json",
+                "AR-001",
+                "--verdict",
+                "VALID",
+                "--evidence",
+                "tests/test_cli.py:1",
+                "--reasoning",
+                "The behavior is confirmed.",
+                "--action",
+                "Apply the minimal fix.",
+            ],
+            [
+                "finalize",
+                "run.json",
+                "--validation-command",
+                "python3 -m unittest",
+                "--validation-result",
+                "PASS",
+            ],
+        )
+
+        for argv in commands:
+            with self.subTest(command=argv[0]):
+                self.assertEqual(parser.parse_args(argv).output_format, "json")
+                self.assertEqual(
+                    parser.parse_args([*argv, "--format", "json"]).output_format,
+                    "json",
+                )
+                self.assertEqual(
+                    parser.parse_args([*argv, "--format", "md"]).output_format, "md"
+                )
+
+    def test_format_rejects_values_other_than_json_and_md(self) -> None:
+        for value in ("xml", "markdown", "md-full", "JSON"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    build_parser().parse_args(
+                        ["quick", "--repo", ".", "--format", value]
+                    )
+
+            self.assertEqual(raised.exception.code, 2)
+
     def test_review_timeout_must_be_positive_and_finite(self) -> None:
         for timeout in ("0", "-1", "nan", "inf"):
             with self.subTest(timeout=timeout), contextlib.redirect_stderr(
@@ -300,6 +355,324 @@ class MainTests(unittest.TestCase):
                 "status": "OPEN",
             },
         )
+
+    def _review_stdout(
+        self, paths: ArtifactPaths, state: ArtifactState, argv: list[str]
+    ) -> str:
+        fake_store = mock.Mock()
+        fake_store.load.return_value = state
+        stdout = io.StringIO()
+        with mock.patch(
+            "agent_review.cli.run_review", return_value=paths
+        ), mock.patch(
+            "agent_review.cli.ArtifactStore", return_value=fake_store
+        ), contextlib.redirect_stdout(stdout):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        return stdout.getvalue()
+
+    def test_default_and_explicit_json_print_the_same_success_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ArtifactPaths(root / "review.json", root / "review.md")
+            state = self._state()
+            expected = (
+                json.dumps(
+                    {
+                        "generation": 1,
+                        "json_path": str(paths.json_path),
+                        "markdown_path": str(paths.markdown_path),
+                        "run_id": "ar-safe-run",
+                        "status": "OPEN",
+                    },
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            omitted = self._review_stdout(paths, state, ["quick", "--repo", str(root)])
+            explicit = self._review_stdout(
+                paths, state, ["quick", "--repo", str(root), "--format", "json"]
+            )
+
+        self.assertEqual(omitted, expected)
+        self.assertEqual(explicit, expected)
+
+    def test_review_format_md_prints_the_artifact_rendering_and_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ArtifactPaths(root / "review.json", root / "review.md")
+            state = self._state()
+            rendered = self._review_stdout(
+                paths, state, ["quick", "--repo", str(root), "--format", "md"]
+            )
+
+        self.assertEqual(rendered, render_cli_markdown(paths, state))
+        self.assertIn("## Artifact", rendered)
+        self.assertTrue(rendered.endswith("\n"))
+        self.assertFalse(rendered.endswith("\n\n"))
+
+    def test_review_format_md_escapes_markdown_punctuation_in_paths(self) -> None:
+        basename = "re`view*[x]<y>\\z"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ArtifactPaths(
+                root / f"{basename}.json", root / f"{basename}.md"
+            )
+            rendered = self._review_stdout(
+                paths, self._state(), ["quick", "--repo", str(root), "--format", "md"]
+            )
+
+        self.assertNotIn(basename, rendered)
+        self.assertIn("re\\`view\\*\\[x\\]\\<y\\>\\\\z.json", rendered)
+        self.assertIn("re\\`view\\*\\[x\\]\\<y\\>\\\\z.md", rendered)
+
+    def test_verify_format_md_prints_the_artifact_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            run_json = Path(directory) / "review.json"
+            state = ArtifactState(self._state().run, generation=2, status="OPEN")
+            fake_store = mock.Mock()
+            fake_store.record.return_value = state
+            stdout = io.StringIO()
+            with mock.patch(
+                "agent_review.cli.ArtifactStore", return_value=fake_store
+            ), mock.patch(
+                "agent_review.cli.run_review"
+            ), contextlib.redirect_stdout(stdout):
+                code = main(
+                    [
+                        "verify",
+                        str(run_json),
+                        "AR-001",
+                        "--verdict",
+                        "INVALID",
+                        "--evidence",
+                        "Inspected source",
+                        "--reasoning",
+                        "Claim is not present",
+                        "--action",
+                        "NO_CHANGE",
+                        "--format",
+                        "md",
+                    ]
+                )
+            absolute = run_json.absolute()
+            expected = render_cli_markdown(
+                ArtifactPaths(absolute, absolute.with_suffix(".md")), state
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.getvalue(), expected)
+        self.assertTrue(stdout.getvalue().endswith("\n"))
+        self.assertFalse(stdout.getvalue().endswith("\n\n"))
+
+    def test_finalize_format_md_prints_the_artifact_rendering(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            run_json = Path(directory) / "review.json"
+            state = ArtifactState(self._state().run, generation=3, status="COMPLETE")
+            fake_store = mock.Mock()
+            fake_store.finalize.return_value = state
+            stdout = io.StringIO()
+            with mock.patch(
+                "agent_review.cli.ArtifactStore", return_value=fake_store
+            ), contextlib.redirect_stdout(stdout):
+                code = main(
+                    [
+                        "finalize",
+                        str(run_json),
+                        "--validation-command",
+                        "python3 -m unittest",
+                        "--validation-result",
+                        "PASS",
+                        "--format",
+                        "md",
+                    ]
+                )
+            absolute = run_json.absolute()
+            expected = render_cli_markdown(
+                ArtifactPaths(absolute, absolute.with_suffix(".md")), state
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.getvalue(), expected)
+
+    def test_unknown_format_value_exits_two_without_stdout(self) -> None:
+        commands = (
+            ["quick", "--repo", "."],
+            ["milestone", "--repo", "."],
+            ["deep", "--repo", "."],
+            [
+                "verify",
+                "run.json",
+                "AR-001",
+                "--verdict",
+                "VALID",
+                "--evidence",
+                "tests/test_cli.py:1",
+                "--reasoning",
+                "The behavior is confirmed.",
+                "--action",
+                "Apply the minimal fix.",
+            ],
+            [
+                "finalize",
+                "run.json",
+                "--validation-command",
+                "python3 -m unittest",
+                "--validation-result",
+                "PASS",
+            ],
+        )
+
+        for argv in commands:
+            with self.subTest(command=argv[0]):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                    io.StringIO()
+                ):
+                    with self.assertRaises(SystemExit) as raised:
+                        main([*argv, "--format", "xml"])
+
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(stdout.getvalue(), "")
+
+    @staticmethod
+    def _ascii_stdout() -> tuple[io.TextIOWrapper, io.BytesIO]:
+        buffer = io.BytesIO()
+        return io.TextIOWrapper(buffer, encoding="ascii"), buffer
+
+    @staticmethod
+    def _non_ascii_state() -> ArtifactState:
+        return ArtifactState(
+            ReviewRun(
+                schema_version=2,
+                run_id="ar-safe-run",
+                mode=ReviewMode.QUICK,
+                reviewer="Claude Code",
+                review_range="working-tree:HEAD",
+                context=(),
+                coverage=CoverageReport(
+                    requested_paths=("日本語/app.py",),
+                    reviewed_paths=("日本語/app.py",),
+                    dropped=(),
+                ),
+                findings=[],
+            ),
+            generation=1,
+            status="OPEN",
+        )
+
+    def test_unencodable_markdown_reports_recovery_json_instead_of_traceback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ArtifactPaths(root / "review.json", root / "review.md")
+            fake_store = mock.Mock()
+            fake_store.load.return_value = self._non_ascii_state()
+            stdout, written = self._ascii_stdout()
+            stderr = io.StringIO()
+            with mock.patch(
+                "agent_review.cli.run_review", return_value=paths
+            ), mock.patch(
+                "agent_review.cli.ArtifactStore", return_value=fake_store
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(["quick", "--repo", str(root), "--format", "md"])
+            stdout.flush()
+
+        self.assertEqual(code, 9)
+        self.assertEqual(written.getvalue(), b"")
+        message = stderr.getvalue()
+        self.assertEqual(len(message.splitlines()), 1)
+        self.assertIn("Markdown standard output could not be encoded", message)
+        self.assertIn(
+            f"recovery_json={json.dumps(str(paths.json_path), ensure_ascii=True)}",
+            message,
+        )
+
+    def test_unencodable_markdown_after_verify_names_the_committed_artifact(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            run_json = Path(directory) / "review.json"
+            fake_store = mock.Mock()
+            fake_store.record.return_value = self._non_ascii_state()
+            stdout, written = self._ascii_stdout()
+            stderr = io.StringIO()
+            with mock.patch(
+                "agent_review.cli.ArtifactStore", return_value=fake_store
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(
+                    [
+                        "verify",
+                        str(run_json),
+                        "AR-001",
+                        "--verdict",
+                        "INVALID",
+                        "--evidence",
+                        "Inspected source",
+                        "--reasoning",
+                        "Claim is not present",
+                        "--action",
+                        "NO_CHANGE",
+                        "--format",
+                        "md",
+                    ]
+                )
+            stdout.flush()
+
+        self.assertEqual(code, 9)
+        self.assertEqual(written.getvalue(), b"")
+        fake_store.record.assert_called_once()
+        self.assertIn(
+            f"recovery_json="
+            f"{json.dumps(str(run_json.absolute()), ensure_ascii=True)}",
+            stderr.getvalue(),
+        )
+
+    def test_unencodable_stdout_does_not_affect_the_json_format(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = ArtifactPaths(root / "review.json", root / "review.md")
+            fake_store = mock.Mock()
+            fake_store.load.return_value = self._non_ascii_state()
+            stdout, written = self._ascii_stdout()
+            stderr = io.StringIO()
+            with mock.patch(
+                "agent_review.cli.run_review", return_value=paths
+            ), mock.patch(
+                "agent_review.cli.ArtifactStore", return_value=fake_store
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(["quick", "--repo", str(root)])
+            stdout.flush()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(
+            json.loads(written.getvalue().decode("ascii"))["json_path"],
+            str(paths.json_path),
+        )
+
+    def test_format_md_leaves_reviewer_failure_output_unchanged(self) -> None:
+        def invoke(argv: list[str]) -> tuple[int, str, str]:
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch(
+                "agent_review.cli.run_review",
+                side_effect=ClaudeExecutableNotFound("PRIVATE body"),
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(argv)
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        baseline = invoke(["quick", "--repo", "."])
+        with_md = invoke(["quick", "--repo", ".", "--format", "md"])
+
+        self.assertEqual(with_md, baseline)
+        self.assertEqual(with_md[1], "")
+        self.assertNotEqual(with_md[2], "")
+        self.assertNotIn("PRIVATE", with_md[2])
 
     def test_git_failures_have_type_specific_content_free_diagnostics(self) -> None:
         cases = (
@@ -1619,6 +1992,215 @@ class ReviewerSelectionTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 main(["verify", "run.json", "AR-001", "--reviewer", "grok"])
         self.assertEqual(raised.exception.code, 2)
+
+
+class RealStoreOutputFormatTests(unittest.TestCase):
+    """`--format` against a real ArtifactStore rather than a mock.
+
+    The mocked tests prove the call order; these prove the recovery contract
+    the documentation states. When stdout cannot encode the Markdown, the new
+    generation is already durable on disk, so exit 9 describes a printing
+    failure over completed work and repeating the command would be wrong.
+    """
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.store = ArtifactStore(self.root)
+
+    def _create(self, *, title: str, basename: str = "review") -> ArtifactPaths:
+        run = ReviewRun(
+            schema_version=2,
+            run_id="ar-real-run",
+            mode=ReviewMode.QUICK,
+            reviewer="Claude Code",
+            review_range="working-tree:HEAD",
+            context=(),
+            coverage=CoverageReport(
+                requested_paths=("src/app.py",),
+                reviewed_paths=("src/app.py",),
+                dropped=(),
+            ),
+            findings=[
+                FindingRecord(
+                    Finding(
+                        id="AR-001",
+                        severity=Severity.LOW,
+                        title=title,
+                        path="src/app.py",
+                        location="src/app.py:1",
+                        category="correctness",
+                        evidence="src/app.py:1",
+                        explanation="Explanation.",
+                        suggested_direction="Direction.",
+                    )
+                )
+            ],
+        )
+        return self.store.create(run, basename=basename)
+
+    @staticmethod
+    def _ascii_stdout() -> tuple[io.TextIOWrapper, io.BytesIO]:
+        buffer = io.BytesIO()
+        return io.TextIOWrapper(buffer, encoding="ascii"), buffer
+
+    def _verify_argv(self, paths: ArtifactPaths, *extra: str) -> list[str]:
+        return [
+            "verify",
+            str(paths.json_path),
+            "AR-001",
+            "--verdict",
+            "INVALID",
+            "--evidence",
+            "Inspected source",
+            "--reasoning",
+            "Claim is not present",
+            "--action",
+            "NO_CHANGE",
+            *extra,
+        ]
+
+    def test_format_md_stdout_matches_the_markdown_the_store_wrote(self) -> None:
+        paths = self._create(title="An ASCII finding title")
+        stdout = io.StringIO()
+
+        with contextlib.redirect_stdout(stdout):
+            code = main(self._verify_argv(paths, "--format", "md"))
+
+        rendered = stdout.getvalue()
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            rendered.startswith(paths.markdown_path.read_text(encoding="utf-8"))
+        )
+        self.assertEqual(
+            rendered[len(paths.markdown_path.read_text(encoding="utf-8")) :],
+            "\n## Artifact\n"
+            f"JSON path: {paths.json_path}\n"
+            f"Markdown path: {paths.markdown_path}\n",
+        )
+
+    def test_ascii_markdown_prints_to_an_ascii_stdout_and_succeeds(self) -> None:
+        paths = self._create(title="An ASCII finding title")
+        stdout, written = self._ascii_stdout()
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(self._verify_argv(paths, "--format", "md"))
+        stdout.flush()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(
+            written.getvalue().decode("ascii"),
+            paths.markdown_path.read_text(encoding="utf-8")
+            + "\n## Artifact\n"
+            + f"JSON path: {paths.json_path}\n"
+            + f"Markdown path: {paths.markdown_path}\n",
+        )
+
+    def test_exit_nine_leaves_the_verify_generation_committed_on_disk(self) -> None:
+        paths = self._create(title="日本語の指摘タイトル")
+        stdout, written = self._ascii_stdout()
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(self._verify_argv(paths, "--format", "md"))
+        stdout.flush()
+
+        self.assertEqual(code, 9)
+        self.assertEqual(written.getvalue(), b"")
+        self.assertIn(
+            f"recovery_json={json.dumps(str(paths.json_path), ensure_ascii=True)}",
+            stderr.getvalue(),
+        )
+
+        state = ArtifactStore(self.root).load(paths)
+        self.assertEqual(state.generation, 2)
+        self.assertIs(state.run.findings[0].verification.verdict, Verdict.INVALID)
+        self.assertIn("日本語の指摘タイトル", paths.markdown_path.read_text("utf-8"))
+
+    def test_exit_nine_leaves_the_finalize_completion_committed_on_disk(self) -> None:
+        paths = self._create(title="日本語の指摘タイトル")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(self._verify_argv(paths)), 0)
+
+        stdout, written = self._ascii_stdout()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(
+                [
+                    "finalize",
+                    str(paths.json_path),
+                    "--validation-command",
+                    "python3 -m unittest",
+                    "--validation-result",
+                    "PASS",
+                    "--format",
+                    "md",
+                ]
+            )
+        stdout.flush()
+
+        self.assertEqual(code, 9)
+        self.assertEqual(written.getvalue(), b"")
+        self.assertIn("recovery_json=", stderr.getvalue())
+
+        state = ArtifactStore(self.root).load(paths)
+        self.assertEqual(state.status, "COMPLETE")
+        self.assertEqual(state.generation, 3)
+
+        # Repeating the command is exactly what an operator must not do.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ) as repeated:
+            self.assertEqual(
+                main(
+                    [
+                        "finalize",
+                        str(paths.json_path),
+                        "--validation-command",
+                        "python3 -m unittest",
+                        "--validation-result",
+                        "PASS",
+                    ]
+                ),
+                7,
+            )
+        self.assertIn("artifact gate failed", repeated.getvalue())
+
+    def test_format_md_leaves_a_validation_failure_unchanged(self) -> None:
+        def invoke(paths: ArtifactPaths, *extra: str) -> tuple[int, str, str]:
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = main(
+                    [
+                        "finalize",
+                        str(paths.json_path),
+                        "--validation-command",
+                        "python3 -m unittest",
+                        "--validation-result",
+                        "FAIL",
+                        *extra,
+                    ]
+                )
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        def prepare(basename: str) -> ArtifactPaths:
+            paths = self._create(title="An ASCII finding title", basename=basename)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(self._verify_argv(paths)), 0)
+            return paths
+
+        baseline = invoke(prepare("baseline"))
+        with_md = invoke(prepare("with-md"), "--format", "md")
+
+        self.assertEqual(baseline[0], 8)
+        self.assertEqual(with_md[0], 8)
+        self.assertEqual(with_md[1], "")
+        self.assertEqual(with_md[2], baseline[2])
+        self.assertIn("validation failed", with_md[2])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ from agent_review.artifact import (
     VerificationIncompleteError,
     finalize_run,
     record_verification,
+    render_cli_markdown,
     render_markdown,
 )
 from agent_review.models import (
@@ -216,6 +217,44 @@ class RendererTests(unittest.TestCase):
         state = ArtifactState(make_run(), generation=1, status="OPEN")
 
         self.assertEqual(render_markdown(state), render_markdown(state))
+
+
+class CliMarkdownRendererTests(unittest.TestCase):
+    @staticmethod
+    def _paths(
+        json_path: str = "/tmp/reviews/review.json",
+        markdown_path: str = "/tmp/reviews/review.md",
+    ) -> ArtifactPaths:
+        return ArtifactPaths(Path(json_path), Path(markdown_path))
+
+    def test_cli_markdown_starts_with_the_artifact_rendering(self) -> None:
+        state = ArtifactState(make_run(pending=1), generation=1, status="OPEN")
+
+        rendered = render_cli_markdown(self._paths(), state)
+
+        self.assertTrue(rendered.startswith(render_markdown(state)))
+
+    def test_cli_markdown_appends_both_paths_under_one_artifact_section(self) -> None:
+        state = ArtifactState(make_run(), generation=1, status="OPEN")
+        paths = self._paths("/tmp/reviews/run.json", "/tmp/reviews/run.md")
+
+        rendered = render_cli_markdown(paths, state)
+
+        suffix = rendered[len(render_markdown(state)) :]
+        self.assertEqual(
+            suffix,
+            "\n## Artifact\n"
+            "JSON path: /tmp/reviews/run.json\n"
+            "Markdown path: /tmp/reviews/run.md\n",
+        )
+
+    def test_cli_markdown_is_deterministic(self) -> None:
+        state = ArtifactState(make_run(pending=1), generation=1, status="OPEN")
+        paths = self._paths()
+
+        self.assertEqual(
+            render_cli_markdown(paths, state), render_cli_markdown(paths, state)
+        )
 
 
 class PureVerificationGateTests(unittest.TestCase):
