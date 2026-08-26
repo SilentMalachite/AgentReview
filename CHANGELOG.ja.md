@@ -9,7 +9,7 @@ AgentReview の主要な変更を記録します。
 形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従い、バージョニングは
 [Semantic Versioning](https://semver.org/lang/ja/) に従います。
 
-## [Unreleased]
+## [0.4.0] - 2026-08-26
 
 ### Added
 
@@ -185,6 +185,7 @@ AgentReview の主要な変更を記録します。
   の扱いを両経路で一本化し、渡し忘れの余地があった内部フラグを削除したうえで、marker が
   ディレクトリの存在のみを記録し内容は記録しない意味論を docstring に明記した (`3d8530d`)
 
+[0.4.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.2.0
 [0.1.0]: https://github.com/SilentMalachite/AgentReview/releases/tag/v0.1.0
